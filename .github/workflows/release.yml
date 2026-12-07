@@ -1,0 +1,62 @@
+
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - '**'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build release binaries
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Build release binaries
+        run: bash ./build-release-binaries.sh
+
+      - name: Collect release assets
+        id: assets
+        shell: bash
+        run: |
+          if [[ ! -d dists ]]; then
+            echo "::error::build-release-binaries.sh did not create dists/"
+            exit 1
+          fi
+
+          mapfile -d '' assets < <(
+            find dists -type f \
+              \( -name '*.tar.gz' -o -name '*.zip' \) \
+              -print0 | sort -z
+          )
+
+          if (( ${#assets[@]} == 0 )); then
+            echo "::error::No .tar.gz or .zip files found in dists/"
+            exit 1
+          fi
+
+          echo "Found ${#assets[@]} release assets:"
+          printf ' - %s\n' "${assets[@]}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mapfile -d '' assets < <(
+            find dists -type f \
+              \( -name '*.tar.gz' -o -name '*.zip' \) \
+              -print0 | sort -z
+          )
+
+          gh release create "$GITHUB_REF_NAME" \
+            "${assets[@]}" \
+            --verify-tag \
+            --generate-notes

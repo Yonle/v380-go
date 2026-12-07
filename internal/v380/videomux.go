@@ -13,12 +13,13 @@ const (
 )
 
 type muxFrame struct {
-	codec mediaCodec
-	jpeg  []byte
-	nals  [][]byte
-	audio []byte
-	key   bool
-	at    time.Time
+	codec    mediaCodec
+	jpeg     []byte
+	nals     [][]byte
+	audio    []byte
+	key      bool
+	at       time.Time
+	audioPTS time.Duration
 }
 
 type videoMuxer struct {
@@ -30,6 +31,10 @@ type videoMuxer struct {
 
 	started time.Time
 	writer  *mkvWriter
+
+	audioClockStarted bool
+	audioStartPTS     time.Duration
+	audioSampleFrames uint64
 
 	hasH264   bool
 	hasJPEG   bool
@@ -192,12 +197,13 @@ func (m *videoMuxer) WriteAudio(payload []byte) error {
 
 	now := time.Now()
 	m.noteStart(now)
+	audioPTS := m.nextAudioPTS(now, uint64(len(payload)/frameSize))
 
 	if m.writer != nil {
 		if m.trackAudio == 0 {
 			return fmt.Errorf("received audio without a PCM track")
 		}
-		return m.writer.WriteAudio(m.trackAudio, m.pts(now), payload)
+		return m.writer.WriteAudio(m.trackAudio, audioPTS, payload)
 	}
 
 	if len(payload) > maxPendingBytes-m.pendingB {
@@ -208,10 +214,10 @@ func (m *videoMuxer) WriteAudio(payload []byte) error {
 	}
 
 	frame := muxFrame{
-		codec: codecPCM,
-		audio: append([]byte(nil), payload...),
-		key:   true,
-		at:    now,
+		codec:    codecPCM,
+		audio:    append([]byte(nil), payload...),
+		key:      true,
+		audioPTS: audioPTS,
 	}
 
 	m.appendPending(frame, len(payload))
@@ -235,6 +241,28 @@ func (m *videoMuxer) pts(at time.Time) time.Duration {
 		return 0
 	}
 	return pts
+}
+
+func (m *videoMuxer) nextAudioPTS(now time.Time, samples uint64) time.Duration {
+	if !m.audioClockStarted {
+		m.audioClockStarted = true
+		m.audioStartPTS = m.pts(now)
+	}
+
+	pts := m.audioStartPTS + pcmSampleOffset(
+		m.audioSampleFrames,
+		m.audioRate,
+	)
+
+	m.audioSampleFrames += samples
+	return pts
+}
+
+func pcmSampleOffset(samples uint64, sampleRate int) time.Duration {
+	rate := uint64(sampleRate)
+
+	return time.Duration(samples/rate)*time.Second +
+		time.Duration(samples%rate)*time.Second/time.Duration(rate)
 }
 
 // maybeStart waits briefly before committing the Matroska track table. If both
@@ -333,7 +361,7 @@ func (m *videoMuxer) writeFrame(frame muxFrame) error {
 		}
 		return m.writer.WriteAudio(
 			m.trackAudio,
-			m.pts(frame.at),
+			frame.audioPTS,
 			frame.audio,
 		)
 

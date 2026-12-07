@@ -119,7 +119,7 @@ close() {
 }
 
 crosscompile() {
-	go tool dist list | grep -E '^(linux)/(386|amd64|arm|arm64|loong64|riscv64)$' | while IFS=/ read os arch; do
+	go tool dist list | grep -E '^(windows|linux|darwin|dragonfly|freebsd|netbsd|openbsd|plan9)/(386|amd64|arm|arm64|loong64|riscv64)$' | while IFS=/ read os arch; do
 		preparedist $os $arch
 		compile $os $arch
 	done

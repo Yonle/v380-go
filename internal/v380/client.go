@@ -41,9 +41,9 @@ func (e *outputError) Error() string { return e.err.Error() }
 func (e *outputError) Unwrap() error { return e.err }
 
 const (
-	streamStartupFallbackDelay     = 3 * time.Second
-	streamReceiveWatchdog          = 3 * time.Second
-	streamStartupReceiveTimeout   = streamStartupFallbackDelay + streamReceiveWatchdog
+	streamStartupFallbackDelay  = 3 * time.Second
+	streamReceiveWatchdog       = 3 * time.Second
+	streamStartupReceiveTimeout = streamStartupFallbackDelay + streamReceiveWatchdog
 )
 
 func NewClient(cfg Config, logger *log.Logger) *Client {
@@ -80,13 +80,16 @@ func (c *Client) Run(ctx context.Context, stdout io.Writer) (runErr error) {
 		}
 	}()
 	attempt := 0
+	totalAttempts := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		attempt++
-		c.log.Printf("[CONNECT] attempt %d to %s:%d", attempt, c.cfg.IP, c.cfg.Port)
-		err := c.runSession(ctx, mux)
+		totalAttempts++
+		c.log.Printf("[CONNECT] attempt %d (total=%d) to %s:%d", attempt, totalAttempts, c.cfg.IP, c.cfg.Port)
+		onMedia := func() { attempt = 0 }
+		err := c.runSession(ctx, mux, onMedia)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -104,7 +107,7 @@ func (c *Client) Run(ctx context.Context, stdout io.Writer) (runErr error) {
 	}
 }
 
-func (c *Client) runSession(ctx context.Context, mux *videoMuxer) error {
+func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()) error {
 	ticket, version, err := c.getAuthTicket(ctx)
 	if err != nil {
 		return fmt.Errorf("auth: %w", err)
@@ -177,6 +180,7 @@ func (c *Client) runSession(ctx context.Context, mux *videoMuxer) error {
 		streamInfo,
 		key,
 		mediaRequest,
+		onMedia,
 	)
 }
 
@@ -242,6 +246,7 @@ func (c *Client) receive(
 	info streamLoginResponse,
 	key []byte,
 	fallbackMediaRequest []byte,
+	onMedia func(),
 ) error {
 	assembler := newFragmentAssembler()
 
@@ -399,22 +404,25 @@ func (c *Client) receive(
 			continue
 		}
 
-		// A valid media fragment is enough to establish that streaming started.
-		// It does not need to be a complete assembled frame.
-		if fallbackTimer != nil {
+		// The first accepted frame fragment establishes that this session is
+		// working. Ignore orphan continuation fragments (Index != 0).
+		if fh.Index == 0 {
 			startupMu.Lock()
-
-			if !mediaSeen {
+			firstMedia := !mediaSeen
+			if firstMedia {
 				mediaSeen = true
+			}
+			startupMu.Unlock()
 
-				if c.cfg.Debug {
-					c.log.Printf(
-						"[STREAM] media activity detected; 0x2101 fallback supressed",
-					)
+			if firstMedia {
+				if onMedia != nil {
+					onMedia()
+					onMedia = nil
+				}
+				if fallbackTimer != nil && c.cfg.Debug {
+					c.log.Printf("[STREAM] media activity detected; 0x2101 fallback suppressed")
 				}
 			}
-
-			startupMu.Unlock()
 		}
 
 		if !complete {

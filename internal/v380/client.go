@@ -40,6 +40,8 @@ type outputError struct{ err error }
 func (e *outputError) Error() string { return e.err.Error() }
 func (e *outputError) Unwrap() error { return e.err }
 
+const streamStartupFallbackDelay = 3 * time.Second
+
 func NewClient(cfg Config, logger *log.Logger) *Client {
 	if cfg.Port == 0 {
 		cfg.Port = 8800
@@ -131,6 +133,18 @@ func (c *Client) runSession(ctx context.Context, mux *videoMuxer) error {
 		return err
 	}
 	mux.SetDimensions(streamInfo.Width, streamInfo.Height)
+	// Device-version >30 V380Decoder cameras expose the 0x1A audio stream as
+	// raw G.711 A-law (PCMA), 8 kHz, mono. Declare this before the Matroska
+	// Tracks element is emitted; Matroska tracks cannot be added afterward.
+	if version > 30 {
+		//if err := mux.SetAudioFormat(8000, 1, 8); err != nil {
+		//	return fmt.Errorf("configure audio track: %w", err)
+		//}
+
+		if err := mux.SetAudioFormat(8000, 1, 16); err != nil {
+			return fmt.Errorf("configure PCM audio track: %w", err)
+		}
+	}
 	c.log.Printf("[STREAM] login OK commVersion=%d size=%dx%d maxPacket=%d audio=%dHz/%dbit/%dch",
 		streamInfo.CommunicationVersion, streamInfo.Width, streamInfo.Height,
 		streamInfo.MaxPacketSize, streamInfo.AudioFrequency, streamInfo.AudioBits, streamInfo.AudioChannels)
@@ -143,16 +157,23 @@ func (c *Client) runSession(ctx context.Context, mux *videoMuxer) error {
 		}
 	}
 
-	start, media := buildStartStream()
+	start, mediaRequest := buildStartStream()
+
 	if err := c.writeStream(conn, start); err != nil {
 		return fmt.Errorf("send command 303: %w", err)
 	}
-	if err := c.writeStream(conn, media); err != nil {
-		return fmt.Errorf("send command 0x2101: %w", err)
-	}
-	c.log.Printf("[STREAM] media requested")
 
-	return c.receive(ctx, conn, mux, version, streamInfo, key)
+	c.log.Printf("[STREAM] command 303 sent")
+
+	return c.receive(
+		ctx,
+		conn,
+		mux,
+		version,
+		streamInfo,
+		key,
+		mediaRequest,
+	)
 }
 
 func (c *Client) setStreamConn(conn net.Conn) {
@@ -209,17 +230,86 @@ func (c *Client) getAuthTicket(ctx context.Context) (uint32, byte, error) {
 	return auth.Ticket, auth.DeviceVersion, nil
 }
 
-func (c *Client) receive(ctx context.Context, conn net.Conn, mux *videoMuxer, deviceVersion byte, info streamLoginResponse, key []byte) error {
+func (c *Client) receive(
+	ctx context.Context,
+	conn net.Conn,
+	mux *videoMuxer,
+	deviceVersion byte,
+	info streamLoginResponse,
+	key []byte,
+	fallbackMediaRequest []byte,
+) error {
 	assembler := newFragmentAssembler()
+
+	// Some firmware requires command 0x2101 after command 303.
+	// Only send it if no valid media fragments arrive within 3 seconds.
+	var startupMu sync.Mutex
+	mediaSeen := false
+
+	fallbackErr := make(chan error, 1)
+	var fallbackTimer *time.Timer
+	var fallbackDone chan struct{}
+
+	if len(fallbackMediaRequest) > 0 {
+		fallbackDone = make(chan struct{})
+
+		fallbackTimer = time.AfterFunc(3*time.Second, func() {
+			defer close(fallbackDone)
+
+			startupMu.Lock()
+			defer startupMu.Unlock()
+
+			if ctx.Err() != nil || mediaSeen {
+				return
+			}
+
+			c.log.Printf(
+				"[STREAM] no media received within 3s; sending 0x2101 fallback",
+			)
+
+			if err := c.writeStream(conn, fallbackMediaRequest); err != nil {
+				select {
+				case fallbackErr <- err:
+				default:
+				}
+				return
+			}
+
+			c.log.Printf("[STREAM] fallback command 0x2101 sent")
+		})
+
+		defer func() {
+			// If the callback has already started, wait for it to finish
+			// before receive() returns and the connection is closed.
+			if !fallbackTimer.Stop() {
+				<-fallbackDone
+			}
+		}()
+	}
+
+	checkFallbackError := func() error {
+		select {
+		case err := <-fallbackErr:
+			return fmt.Errorf("send fallback command 0x2101: %w", err)
+		default:
+			return nil
+		}
+	}
 
 	var fragmentCount uint32
 	ackTimer := time.Now()
 	header := make([]byte, 12)
 	for {
+		if err := checkFallbackError(); err != nil {
+			return err
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := readExact(ctx, conn, header, 15*time.Second); err != nil {
+			if fallbackErr := checkFallbackError(); fallbackErr != nil {
+				return fallbackErr
+			}
 			return err
 		}
 		fh, err := parseFragmentHeader(header)
@@ -229,6 +319,9 @@ func (c *Client) receive(ctx context.Context, conn net.Conn, mux *videoMuxer, de
 		}
 		payload := make([]byte, int(fh.Length))
 		if err := readExact(ctx, conn, payload, 15*time.Second); err != nil {
+			if fallbackErr := checkFallbackError(); fallbackErr != nil {
+				return fallbackErr
+			}
 			return err
 		}
 
@@ -248,10 +341,27 @@ func (c *Client) receive(ctx context.Context, conn net.Conn, mux *videoMuxer, de
 			}
 		}
 
+		if c.cfg.Debug && (fh.Type == 0x16 || fh.Type == 0x1A) {
+			c.log.Printf(
+				"[RX-AUDIO] type=0x%02x total=%d index=%d len=%d head=%x",
+				fh.Type,
+				fh.Total,
+				fh.Index,
+				fh.Length,
+				payload[:min(len(payload), 12)],
+			)
+		}
+
 		if fh.Type == 0x5B {
 			continue
 		}
-		if fh.Type != 0x00 && fh.Type != 0x01 && fh.Type != 0x28 && fh.Type != 0x29 && fh.Type != 0x09 && fh.Type != 0x1A {
+		if fh.Type != 0x00 &&
+			fh.Type != 0x01 &&
+			fh.Type != 0x28 &&
+			fh.Type != 0x29 &&
+			fh.Type != 0x09 &&
+			fh.Type != 0x16 &&
+			fh.Type != 0x1A {
 			c.log.Printf("[FRAME] unknown type=0x%02x len=%d", fh.Type, fh.Length)
 			continue
 		}
@@ -261,7 +371,75 @@ func (c *Client) receive(ctx context.Context, conn net.Conn, mux *videoMuxer, de
 			c.log.Printf("[FRAG] %v", err)
 			continue
 		}
+
+		// A valid media fragment is enough to establish that streaming started.
+		// It does not need to be a complete assembled frame.
+		if fallbackTimer != nil {
+			startupMu.Lock()
+
+			if !mediaSeen {
+				mediaSeen = true
+				fallbackTimer.Stop()
+
+				if c.cfg.Debug {
+					c.log.Printf(
+						"[STREAM] media activity detected; 0x2101 fallback cancelled",
+					)
+				}
+			}
+
+			startupMu.Unlock()
+		}
+
 		if !complete {
+			continue
+		}
+
+		// 0x16: legacy IMA ADPCM audio.
+		if fh.Type == 0x16 {
+			const mediaHeaderSize = 16
+
+			if len(assembled) <= mediaHeaderSize {
+				c.log.Printf("[AUDIO] invalid frame size=%d", len(assembled))
+				continue
+			}
+
+			// Remove only the outer media header.
+			audioData := append([]byte(nil), assembled[mediaHeaderSize:]...)
+
+			// Decrypt the entire audio payload, including its IMA header.
+			if deviceVersion > 30 {
+				if info.CommunicationVersion == 21 {
+					err = decryptMediaPre2k(audioData, key, 1)
+				} else {
+					err = decryptAudioFrame(audioData, key)
+				}
+
+				if err != nil {
+					return fmt.Errorf("decrypt audio frame 0x16: %w", err)
+				}
+			}
+
+			pcm, err := decodeIMAADPCMBlock(audioData)
+			if err != nil {
+				c.log.Printf("[AUDIO] invalid IMA block: %v", err)
+				continue
+			}
+
+			if err := mux.WriteAudio(pcm); err != nil {
+				return &outputError{err: err}
+			}
+
+			if c.cfg.Debug {
+				c.log.Printf(
+					"[AUDIO] IMA ADPCM: encrypted=%d compressed=%d PCM=%d samples=%d",
+					len(audioData),
+					len(audioData)-4,
+					len(pcm),
+					len(pcm)/2,
+				)
+			}
+
 			continue
 		}
 
@@ -325,10 +503,25 @@ func (c *Client) receive(ctx context.Context, conn net.Conn, mux *videoMuxer, de
 				return &outputError{err: err}
 			}
 		case 0x1A:
-			// Audio type 0x1A is still decrypted using the original transform.
-			// Its codec is not identified by the current source, so no false
-			// Matroska audio CodecID is written here.
-			c.log.Printf("[AUDIO] received decoded payload len=%d; muxing skipped (codec not identified)", len(frame.Payload))
+			// Newer profile: raw G.711 A-law.
+			if deviceVersion <= 30 {
+				c.log.Printf("[AUDIO] unexpected 0x1A on legacy device profile")
+				continue
+			}
+
+			pcm := decodeG711ALaw(frame.Payload)
+
+			if err := mux.WriteAudio(pcm); err != nil {
+				return &outputError{err: err}
+			}
+
+			if c.cfg.Debug {
+				c.log.Printf(
+					"[AUDIO] PCMA decoded: compressed=%d PCM=%d",
+					len(frame.Payload),
+					len(pcm),
+				)
+			}
 		}
 	}
 }

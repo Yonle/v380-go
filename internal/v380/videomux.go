@@ -13,9 +13,10 @@ const (
 )
 
 type muxFrame struct {
-	codec videoCodec
+	codec mediaCodec
 	jpeg  []byte
 	nals  [][]byte
+	audio []byte
 	key   bool
 	at    time.Time
 }
@@ -34,6 +35,12 @@ type videoMuxer struct {
 	hasJPEG   bool
 	trackH264 uint64
 	trackJPEG uint64
+
+	hasAudio      bool
+	audioRate     int
+	audioChannels int
+	audioBitDepth int
+	trackAudio    uint64
 
 	pending  []muxFrame
 	pendingB int
@@ -58,8 +65,43 @@ func (m *videoMuxer) SetDimensions(width, height int) {
 	}
 }
 
+// SetAudioFormat declares the normalized audio output format.
+// All incoming audio codecs must be decoded to signed PCM before WriteAudio.
+func (m *videoMuxer) SetAudioFormat(sampleRate, channels, bitDepth int) error {
+	if sampleRate <= 0 || sampleRate > 192000 {
+		return fmt.Errorf("invalid audio sample rate %d", sampleRate)
+	}
+	if channels <= 0 || channels > 8 {
+		return fmt.Errorf("invalid audio channel count %d", channels)
+	}
+	if bitDepth != 16 {
+		return fmt.Errorf("PCM output requires 16-bit samples, got %d", bitDepth)
+	}
+	if m.writer != nil {
+		if m.hasAudio &&
+			m.audioRate == sampleRate &&
+			m.audioChannels == channels &&
+			m.audioBitDepth == bitDepth {
+			return nil
+		}
+		return fmt.Errorf("cannot add or change audio track after Matroska header was written")
+	}
+	if m.hasAudio &&
+		(m.audioRate != sampleRate ||
+			m.audioChannels != channels ||
+			m.audioBitDepth != bitDepth) {
+		return fmt.Errorf("audio format changed during stream")
+	}
+
+	m.hasAudio = true
+	m.audioRate = sampleRate
+	m.audioChannels = channels
+	m.audioBitDepth = bitDepth
+	return nil
+}
+
 func (m *videoMuxer) WriteJPEG(jpeg []byte, cameraTS uint64) error {
-	_ = cameraTS // The C# source does not establish the timestamp's unit.
+	_ = cameraTS // V380 camera timestamp units/reliability are not established.
 	var err error
 	jpeg, _, err = normalizeJPEG(jpeg)
 	if err != nil {
@@ -130,6 +172,52 @@ func (m *videoMuxer) writeH264Nals(nals [][]byte, keyHint bool) error {
 	return m.maybeStart(now, false)
 }
 
+// WriteAudio writes one complete S16LE PCM access unit.
+func (m *videoMuxer) WriteAudio(payload []byte) error {
+	if len(payload) == 0 {
+		return nil
+	}
+	if !m.hasAudio {
+		return fmt.Errorf("audio frame received before SetAudioFormat")
+	}
+
+	frameSize := m.audioChannels * (m.audioBitDepth / 8)
+	if len(payload)%frameSize != 0 {
+		return fmt.Errorf(
+			"invalid PCM payload size=%d (expected multiples of %d bytes)",
+			len(payload),
+			frameSize,
+		)
+	}
+
+	now := time.Now()
+	m.noteStart(now)
+
+	if m.writer != nil {
+		if m.trackAudio == 0 {
+			return fmt.Errorf("received audio without a PCM track")
+		}
+		return m.writer.WriteAudio(m.trackAudio, m.pts(now), payload)
+	}
+
+	if len(payload) > maxPendingBytes-m.pendingB {
+		return fmt.Errorf(
+			"media startup probe exceeded %d MiB before Matroska header initialization",
+			maxPendingBytes/(1024*1024),
+		)
+	}
+
+	frame := muxFrame{
+		codec: codecPCM,
+		audio: append([]byte(nil), payload...),
+		key:   true,
+		at:    now,
+	}
+
+	m.appendPending(frame, len(payload))
+	return m.maybeStart(now, false)
+}
+
 func (m *videoMuxer) noteStart(now time.Time) {
 	if m.started.IsZero() {
 		m.started = now
@@ -151,7 +239,7 @@ func (m *videoMuxer) pts(at time.Time) time.Duration {
 
 // maybeStart waits briefly before committing the Matroska track table. If both
 // V380 video types are seen during that window, both tracks are declared up
-// front; Matroska cannot add a new track after the Tracks element is written.
+// front; configured audio is also declared before the Tracks element is written.
 func (m *videoMuxer) maybeStart(now time.Time, force bool) error {
 	if m.writer != nil || len(m.pending) == 0 {
 		return nil
@@ -183,8 +271,8 @@ func (m *videoMuxer) maybeStart(now time.Time, force bool) error {
 		tracks = append(tracks, mkvTrackSpec{Number: 1, Codec: codecH264, Width: m.width, Height: m.height, FPS: m.fps, AVCC: avcc})
 		m.trackH264 = 1
 		if m.hasJPEG {
-			tracks = append(tracks, mkvTrackSpec{Number: 2, Codec: codecMJPEG, Width: m.width, Height: m.height, FPS: m.fps})
-			m.trackJPEG = 2
+			m.trackJPEG = uint64(len(tracks) + 1)
+			tracks = append(tracks, mkvTrackSpec{Number: m.trackJPEG, Codec: codecMJPEG, Width: m.width, Height: m.height, FPS: m.fps})
 		}
 	case !m.hasH264 && m.hasJPEG && probeExpired:
 		tracks = append(tracks, mkvTrackSpec{Number: 1, Codec: codecMJPEG, Width: m.width, Height: m.height, FPS: m.fps})
@@ -195,17 +283,36 @@ func (m *videoMuxer) maybeStart(now time.Time, force bool) error {
 		return nil
 	}
 
+	if m.hasAudio {
+		m.trackAudio = uint64(len(tracks) + 1)
+		tracks = append(tracks, mkvTrackSpec{
+			Number:     m.trackAudio,
+			Codec:      codecPCM,
+			SampleRate: m.audioRate,
+			Channels:   m.audioChannels,
+			BitDepth:   m.audioBitDepth,
+		})
+	}
+
 	writer, err := newMKVWriter(m.out, tracks...)
 	if err != nil {
 		return err
 	}
 	m.writer = writer
-	if m.trackH264 != 0 && m.trackJPEG != 0 {
+	switch {
+	case m.trackH264 != 0 && m.trackJPEG != 0:
 		m.logger.Printf("[MUX] Matroska initialized: AVC + MJPEG tracks (%dx%d)", m.width, m.height)
-	} else if m.trackH264 != 0 {
+	case m.trackH264 != 0:
 		m.logger.Printf("[MUX] Matroska initialized: H.264/AVC %dx%d", m.width, m.height)
-	} else {
+	default:
 		m.logger.Printf("[MUX] Matroska initialized: MJPEG %dx%d", m.width, m.height)
+	}
+	if m.trackAudio != 0 {
+		m.logger.Printf(
+			"[MUX] Matroska audio track: PCM S16LE %d Hz, %d channel(s)",
+			m.audioRate,
+			m.audioChannels,
+		)
 	}
 
 	for _, frame := range m.pending {
@@ -220,18 +327,35 @@ func (m *videoMuxer) maybeStart(now time.Time, force bool) error {
 
 func (m *videoMuxer) writeFrame(frame muxFrame) error {
 	switch frame.codec {
+	case codecPCM:
+		if m.trackAudio == 0 {
+			return fmt.Errorf("internal mux error: no PCM track declared")
+		}
+		return m.writer.WriteAudio(
+			m.trackAudio,
+			m.pts(frame.at),
+			frame.audio,
+		)
+
 	case codecMJPEG:
 		if m.trackJPEG == 0 {
 			return fmt.Errorf("internal mux error: no MJPEG track declared")
 		}
-		return m.writer.WriteVideo(m.trackJPEG, m.pts(frame.at), frame.jpeg, true)
+		return m.writer.WriteVideo(
+			m.trackJPEG,
+			m.pts(frame.at),
+			frame.jpeg,
+			true,
+		)
+
 	case codecH264:
 		if m.trackH264 == 0 {
 			return fmt.Errorf("internal mux error: no AVC track declared")
 		}
 		return m.writeH264Sample(frame.nals, frame.key, frame.at)
+
 	default:
-		return fmt.Errorf("unsupported pending video codec %d", frame.codec)
+		return fmt.Errorf("unsupported pending media codec %d", frame.codec)
 	}
 }
 

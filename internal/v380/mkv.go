@@ -4,24 +4,31 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"time"
 )
 
-type videoCodec int
+type mediaCodec int
 
 const (
-	codecUnknown videoCodec = iota
+	codecUnknown mediaCodec = iota
 	codecMJPEG
 	codecH264
+	codecPCMA // G.711 A-law (PCMA), carried as A_MS/ACM in Matroska.
+	codecPCM  // Signed 16-bit little-endian PCM
+
 )
 
 type mkvTrackSpec struct {
-	Number uint64
-	Codec  videoCodec
-	Width  int
-	Height int
-	FPS    int
-	AVCC   []byte
+	Number     uint64
+	Codec      mediaCodec
+	Width      int
+	Height     int
+	FPS        int
+	AVCC       []byte
+	SampleRate int
+	Channels   int
+	BitDepth   int
 }
 
 type mkvWriter struct {
@@ -45,14 +52,35 @@ func newMKVWriter(w io.Writer, tracks ...mkvTrackSpec) (*mkvWriter, error) {
 			return nil, fmt.Errorf("duplicate Matroska track number %d", spec.Number)
 		}
 		seenTracks[spec.Number] = struct{}{}
+
 		switch spec.Codec {
 		case codecMJPEG:
 		case codecH264:
 			if len(spec.AVCC) == 0 {
 				return nil, fmt.Errorf("H.264 Matroska track requires SPS/PPS CodecPrivate")
 			}
+		case codecPCMA:
+			if spec.SampleRate <= 0 || spec.SampleRate > 192000 {
+				return nil, fmt.Errorf("invalid PCMA sample rate %d", spec.SampleRate)
+			}
+			if spec.Channels <= 0 || spec.Channels > 8 {
+				return nil, fmt.Errorf("invalid PCMA channel count %d", spec.Channels)
+			}
+			if spec.BitDepth != 8 {
+				return nil, fmt.Errorf("PCMA requires 8-bit samples, got %d", spec.BitDepth)
+			}
+		case codecPCM:
+			if spec.SampleRate <= 0 || spec.SampleRate > 192000 {
+				return nil, fmt.Errorf("invalid PCM sample rate %d", spec.SampleRate)
+			}
+			if spec.Channels <= 0 || spec.Channels > 8 {
+				return nil, fmt.Errorf("invalid PCM channel count %d", spec.Channels)
+			}
+			if spec.BitDepth != 16 {
+				return nil, fmt.Errorf("PCM requires 16-bit samples, got %d", spec.BitDepth)
+			}
 		default:
-			return nil, fmt.Errorf("unsupported Matroska video codec %d", spec.Codec)
+			return nil, fmt.Errorf("unsupported Matroska codec %d", spec.Codec)
 		}
 	}
 
@@ -87,45 +115,75 @@ func newMKVWriter(w io.Writer, tracks ...mkvTrackSpec) (*mkvWriter, error) {
 
 	trackEntries := make([][]byte, 0, len(tracks))
 	for _, spec := range tracks {
-		width, height := spec.Width, spec.Height
-		if width <= 0 {
-			width = 1280
-		}
-		if height <= 0 {
-			height = 720
-		}
-		fps := spec.FPS
-		if fps <= 0 {
-			fps = 4
-		}
-		if fps > 240 {
-			fps = 240
+		codecID := ""
+		trackType := uint64(1)
+		trackChildren := [][]byte{
+			uintElement(0xD7, spec.Number),   // TrackNumber
+			uintElement(0x73C5, spec.Number), // TrackUID
+			uintElement(0x83, trackType),     // TrackType
+			uintElement(0x9C, 0),             // FlagLacing
 		}
 
-		codecID := ""
 		switch spec.Codec {
 		case codecMJPEG:
 			codecID = "V_MJPEG"
 		case codecH264:
 			codecID = "V_MPEG4/ISO/AVC"
+		case codecPCMA:
+			trackType = 2
+			codecID = "A_MS/ACM"
+			trackChildren[2] = uintElement(0x83, trackType)
+		case codecPCM:
+			trackType = 2
+			codecID = "A_PCM/INT/LIT"
+			trackChildren[2] = uintElement(0x83, trackType)
 		}
 
-		trackChildren := [][]byte{
-			uintElement(0xD7, spec.Number),   // TrackNumber
-			uintElement(0x73C5, spec.Number), // TrackUID
-			uintElement(0x83, 1),             // TrackType: video
-			uintElement(0x9C, 0),             // FlagLacing
-			stringElement(0x86, codecID),
-			uintElement(0x23E383, uint64(time.Second/time.Duration(fps))), // DefaultDuration
-		}
-		if spec.Codec == codecH264 {
+		trackChildren = append(trackChildren, stringElement(0x86, codecID))
+		switch spec.Codec {
+		case codecH264:
 			trackChildren = append(trackChildren, binaryElement(0x63A2, spec.AVCC))
+		case codecPCMA:
+			trackChildren = append(trackChildren,
+				binaryElement(0x63A2, waveFormatExPCMA(spec.SampleRate, spec.Channels)),
+				master(0xE1,
+					floatElement(0xB5, float64(spec.SampleRate)), // SamplingFrequency
+					uintElement(0x9F, uint64(spec.Channels)),     // Channels
+					uintElement(0x6264, uint64(spec.BitDepth)),   // BitDepth
+				),
+			)
+		case codecPCM:
+			trackChildren = append(trackChildren,
+				master(0xE1,
+					floatElement(0xB5, float64(spec.SampleRate)),
+					uintElement(0x9F, uint64(spec.Channels)),
+					uintElement(0x6264, uint64(spec.BitDepth)),
+				),
+			)
 		}
-		video := master(0xE0,
-			uintElement(0xB0, uint64(width)),
-			uintElement(0xBA, uint64(height)),
-		)
-		trackChildren = append(trackChildren, video)
+		if spec.Codec == codecMJPEG || spec.Codec == codecH264 {
+			width, height := spec.Width, spec.Height
+			if width <= 0 {
+				width = 1280
+			}
+			if height <= 0 {
+				height = 720
+			}
+			fps := spec.FPS
+			if fps <= 0 {
+				fps = 4
+			}
+			if fps > 240 {
+				fps = 240
+			}
+			trackChildren = append(trackChildren,
+				uintElement(0x23E383, uint64(time.Second/time.Duration(fps))), // DefaultDuration
+				master(0xE0,
+					uintElement(0xB0, uint64(width)),
+					uintElement(0xBA, uint64(height)),
+				),
+			)
+		}
 		trackEntries = append(trackEntries, master(0xAE, trackChildren...))
 	}
 
@@ -141,6 +199,15 @@ func newMKVWriter(w io.Writer, tracks ...mkvTrackSpec) (*mkvWriter, error) {
 }
 
 func (m *mkvWriter) WriteVideo(track uint64, pts time.Duration, payload []byte, keyframe bool) error {
+	return m.writeBlock(track, pts, payload, keyframe)
+}
+
+func (m *mkvWriter) WriteAudio(track uint64, pts time.Duration, payload []byte) error {
+	// Audio packets are independently decodable; mark each SimpleBlock as a keyframe.
+	return m.writeBlock(track, pts, payload, true)
+}
+
+func (m *mkvWriter) writeBlock(track uint64, pts time.Duration, payload []byte, keyframe bool) error {
 	if m == nil || m.closed {
 		return fmt.Errorf("Matroska writer is closed")
 	}
@@ -180,6 +247,23 @@ func (m *mkvWriter) Close() error {
 	m.closed = true
 	// The Segment uses unknown size, so no trailer or seek-back is needed.
 	return nil
+}
+
+// WAVEFORMATEX for WAVE_FORMAT_ALAW (0x0006). Matroska's A_MS/ACM mapping
+// stores the complete little-endian WAVEFORMATEX structure in CodecPrivate.
+func waveFormatExPCMA(sampleRate, channels int) []byte {
+	const bitsPerSample = 8
+	blockAlign := channels * bitsPerSample / 8
+	avgBytesPerSec := sampleRate * blockAlign
+	out := make([]byte, 18)
+	binary.LittleEndian.PutUint16(out[0:2], 0x0006) // WAVE_FORMAT_ALAW
+	binary.LittleEndian.PutUint16(out[2:4], uint16(channels))
+	binary.LittleEndian.PutUint32(out[4:8], uint32(sampleRate))
+	binary.LittleEndian.PutUint32(out[8:12], uint32(avgBytesPerSec))
+	binary.LittleEndian.PutUint16(out[12:14], uint16(blockAlign))
+	binary.LittleEndian.PutUint16(out[14:16], bitsPerSample)
+	binary.LittleEndian.PutUint16(out[16:18], 0) // cbSize
+	return out
 }
 
 func writeFull(w io.Writer, b []byte) error {
@@ -246,6 +330,12 @@ func uintElement(id uint32, value uint64) []byte {
 		start++
 	}
 	return element(id, tmp[start:])
+}
+
+func floatElement(id uint32, value float64) []byte {
+	var tmp [8]byte
+	binary.BigEndian.PutUint64(tmp[:], math.Float64bits(value))
+	return element(id, tmp[:])
 }
 
 func stringElement(id uint32, value string) []byte { return element(id, []byte(value)) }

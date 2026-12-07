@@ -62,7 +62,7 @@ compile() {
 	echo "--- Compiling for $os/$arch platform"
 
 	if ! CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
-		go build -o "$distdir/$progname$winex" ../; then
+		go build -o "$distdir/$progname$winex" ../cmd/v380/; then
 
 		echo "--- Compilation failed for $os/$arch. Destroying distdir..."
 		rm -rf -- "$distdir"

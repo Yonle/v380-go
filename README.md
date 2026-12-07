@@ -1,8 +1,21 @@
 # v380-go
 
-A Go rewrite of the V380 **LAN capture path**. It performs the original V380 ticket exchange, stream login, media-start exchange, fragment reassembly, AES transforms, and writes a streamable **Matroska (MKV) container to stdout by default**.
+A Go implementation of the V380 **LAN feed capture path**. It performs the original V380 ticket exchange, stream login, media-start exchange, fragment reassembly, AES transforms, audio decoding, and writes a streamable **Matroska (MKV) container to stdout by default**.
 
-The application does not decode, transcode, or launch FFmpeg. FFmpeg is an optional downstream tool for repackaging/remuxing the captured stream.
+The application focuses on capturing and recording the camera's media feed. It does not launch FFmpeg or depend on external media-processing tools.
+
+## Features
+
+- LAN camera authentication and stream login.
+- Media fragment reassembly and decryption.
+- MJPEG video capture.
+- IMA ADPCM audio decoding.
+- G.711 A-law decoding, currently implemented but not yet verified against a physical camera.
+- Decoded audio is output as signed 16-bit little-endian PCM.
+- Matroska muxing with video and audio tracks.
+- Automatic reconnection after stream failures.
+- LAN device discovery.
+- Camera control payload helpers exposed through the Go API.
 
 ## Build
 
@@ -21,30 +34,36 @@ export V380_IP=192.168.100.38
 export V380_PORT=8800
 export V380_DEVICE_ID=123456789
 export V380_USERNAME=admin
-read -rsp 'Camera password: ' V380_PASSWORD; export V380_PASSWORD; echo
+read -rsp 'Camera password: ' V380_PASSWORD
+export V380_PASSWORD
+echo
 
 ./v380 > camera.mkv 2> v380.log
 ```
 
-The equivalent flags are `--ip`, `--port`, `--device-id`, `--username`, `--password`, and `--fps`. Prefer `V380_PASSWORD` over `--password` because command-line arguments may be visible in process listings.
+The equivalent flags are `--ip`, `--port`, `--device-id`, `--username`, `--password`, and `--fps`.
 
-The process reconnects and repeats the ticket/login/start exchange after a stream failure. Logs go to stderr; stdout is reserved for binary Matroska data. Do not mix diagnostic output into stdout.
+Prefer `V380_PASSWORD` over `--password` because command-line arguments may be visible in process listings.
 
-## Optional FFmpeg repack
+The process reconnects and repeats the ticket, login, and stream-start exchange after a stream failure. Logs go to stderr; stdout is reserved for binary Matroska data. Do not mix diagnostic output into stdout.
 
-The Go client does not invoke FFmpeg. Use it downstream only when you need a different container:
+## Optional FFmpeg processing
+
+The Go client does not invoke FFmpeg. You can use it downstream when you need another container or additional processing.
+
+For example, remux the captured stream into NUT:
 
 ```sh
 ./v380 2>v380.log | ffmpeg -i pipe:0 -map 0 -c copy -f nut camera.nut
 ```
 
-Or retain Matroska while remuxing to a file:
+Or retain Matroska:
 
 ```sh
 ./v380 2>v380.log | ffmpeg -i pipe:0 -map 0 -c copy -f matroska camera.mkv
 ```
 
-These commands copy the encoded video streams; they do not re-encode them.
+These commands copy the encoded video and audio streams where possible; they do not re-encode them.
 
 ## Discovery
 
@@ -56,35 +75,44 @@ This sends the existing `NVDEVSEARCH^100` UDP broadcast to port 10008 and listen
 
 ## Protocol coverage
 
-- **LAN only.** Cloud dispatch/login was left out deliberately and can be added separately.
+- **LAN only.** Performs the original V380 ticket exchange and stream authentication.
 - Auth request `1167` / response `1168`, including the original 520-byte LAN request layout and 64-byte password field.
-- Stream login `301` / response `401`, followed by command `303` and the 16-byte `0x2101` media-start request.
+- Stream login `301` / response `401`.
+- Stream start command `303`, with a delayed `0x2101` fallback request when no media activity is detected during startup.
 - Flow-control ACK command `0x138D` every 30 received media fragments.
 - Reassembles the 12-byte `0x7F` fragment protocol and strips the 16-byte V380 media-frame header.
-- Preserves the source AES behavior: ticket-derived media key, the video transform that decrypts four 16-byte blocks in each 80-byte group, the aligned audio AES-ECB transform, and the communication-version-21 pre-2K transform.
-- Media type `0x09` is treated as JPEG/MJPEG. The receiver locates the JPEG EOI marker and trims trailing fragment padding instead of assuming EOI is the final two bytes.
-- Media types `0x00` and `0x01` are treated as H.264 Annex-B and muxed as Matroska AVC after SPS/PPS are found.
-- Alternate media types `0x28` / `0x29` are accepted only when the NAL payload is consistent with AVC. HEVC is detected and rejected rather than mislabeled as H.264.
-- Audio type `0x1A` is decrypted but not muxed. The supplied C# source does not identify the audio codec, so this implementation does not invent a Matroska audio CodecID.
-- PTZ, light, siren, and image-control payloads are exposed through the Go `Client` API (`SendControl`, `SirenFor`, and `ControlPayload`).
+- Preserves the source AES behavior: ticket-derived media key, video transforms, aligned audio AES-ECB transform, and the communication-version-21 pre-2K transform.
+- Media type `0x09` is treated as JPEG/MJPEG. The receiver locates the JPEG EOI marker and trims trailing fragment padding rather than assuming EOI is the final two bytes.
+- IMA ADPCM audio is decoded into signed 16-bit PCM.
+- G.711 A-law decoding is implemented, but still requires verification against an actual camera feed.
 
-## Matroska startup behavior
+## Matroska output
 
-Matroska's track table is fixed when the header is written. The muxer therefore probes the opening 750 ms before committing the header:
+The application writes captured video and decoded audio into a Matroska container.
 
-- If both AVC and JPEG appear during startup, one MKV Segment is written with an AVC video track and an MJPEG video track.
-- If only one format appears, the muxer writes a single-track MKV for that format after the probe window expires.
-- On clean shutdown, any pending single-format startup data is flushed immediately.
-- If the stream changes codec after the MKV header is committed without a corresponding track, the program exits with an explicit error instead of corrupting the file.
+Audio is represented as signed 16-bit little-endian PCM (`pcm_s16le`) after decoding. This avoids storing compressed camera audio under an incompatible Matroska codec identifier.
 
-Timestamps use local monotonic packet-arrival time because the source code does not establish the camera timestamp unit. Missing dimensions fall back to 1280x720; missing frame rate falls back to 4 fps.
+Timestamps use local monotonic packet-arrival time because the source implementation does not establish the camera timestamp unit. Missing dimensions fall back to 1280x720; missing frame rate falls back to 4 fps.
 
-## Not ported from the C# application yet
+## Acknowledgements
 
-This deliverable is the LAN capture/protocol rewrite, not complete feature parity with every service in the original source dump. The cloud relay, RTSP server, ONVIF endpoints, HTTP control panel, and browser MJPEG/snapshot server are not included in this first Go cut. The original control payloads and LAN discovery are retained so those features can be built on the Go client later.
+This project was developed with reference to existing V380 protocol implementations:
+
+- [PyanSofyan/V380Decoder](https://github.com/PyanSofyan/V380Decoder)
+- [prsyahmi/v380](https://github.com/prsyahmi/v380)
+
+These projects provided useful references and inspiration for understanding the V380 protocol.
 
 ## Verification status
 
-The project includes tests for packet layouts, password/decryption behavior, fragment assembly, H.264 and MJPEG Matroska output, a two-video-track Matroska stream, and a mock TCP camera that exercises the LAN handshake and JPEG path. `go test -race ./...`, `go vet ./...`, and `go build ./cmd/v380` are expected to pass.
+The project includes tests for packet layouts, password and decryption behavior, fragment assembly, audio decoding, Matroska output, and mock TCP camera interactions.
 
-A real connection to the physical camera has not been tested from the build environment. Authentication packet layout, media start, and AES behavior were ported from the supplied C# source, but the first live-camera run is still the final compatibility check.
+Run the test suite and static checks:
+
+```sh
+go test -race ./...
+go vet ./...
+go build ./cmd/v380
+```
+
+G.711 A-law decoding is implemented but has not yet been verified against a physical camera. A real connection to the target camera remains the final compatibility check for the complete capture path.

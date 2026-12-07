@@ -40,7 +40,11 @@ type outputError struct{ err error }
 func (e *outputError) Error() string { return e.err.Error() }
 func (e *outputError) Unwrap() error { return e.err }
 
-const streamStartupFallbackDelay = 3 * time.Second
+const (
+	streamStartupFallbackDelay     = 3 * time.Second
+	streamReceiveWatchdog          = 3 * time.Second
+	streamStartupReceiveTimeout   = streamStartupFallbackDelay + streamReceiveWatchdog
+)
 
 func NewClient(cfg Config, logger *log.Logger) *Client {
 	if cfg.Port == 0 {
@@ -253,7 +257,7 @@ func (c *Client) receive(
 	if len(fallbackMediaRequest) > 0 {
 		fallbackDone = make(chan struct{})
 
-		fallbackTimer = time.AfterFunc(3*time.Second, func() {
+		fallbackTimer = time.AfterFunc(streamStartupFallbackDelay, func() {
 			defer close(fallbackDone)
 
 			startupMu.Lock()
@@ -296,6 +300,27 @@ func (c *Client) receive(
 		}
 	}
 
+	// Give startup fallback time to run and the camera another watchdog
+	// interval to respond. After the first accepted media fragment, enforce
+	// the shorter inactivity watchdog.
+	receiveReadTimeout := func() time.Duration {
+		startupMu.Lock()
+		defer startupMu.Unlock()
+		if mediaSeen {
+			return streamReceiveWatchdog
+		}
+		return streamStartupReceiveTimeout
+	}
+	reportWatchdog := func(stage string, err error) {
+		startupMu.Lock()
+		active := mediaSeen
+		startupMu.Unlock()
+		var netErr net.Error
+		if active && errors.As(err, &netErr) && netErr.Timeout() {
+			c.log.Printf("[WATCHDOG] no incoming data for %s while reading %s; reconnecting", streamReceiveWatchdog, stage)
+		}
+	}
+
 	var fragmentCount uint32
 	ackTimer := time.Now()
 	header := make([]byte, 12)
@@ -306,10 +331,11 @@ func (c *Client) receive(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := readExact(ctx, conn, header, 15*time.Second); err != nil {
+		if err := readExactIdle(ctx, conn, header, receiveReadTimeout()); err != nil {
 			if fallbackErr := checkFallbackError(); fallbackErr != nil {
 				return fallbackErr
 			}
+			reportWatchdog("fragment header", err)
 			return err
 		}
 		fh, err := parseFragmentHeader(header)
@@ -318,10 +344,11 @@ func (c *Client) receive(
 			continue
 		}
 		payload := make([]byte, int(fh.Length))
-		if err := readExact(ctx, conn, payload, 15*time.Second); err != nil {
+		if err := readExactIdle(ctx, conn, payload, receiveReadTimeout()); err != nil {
 			if fallbackErr := checkFallbackError(); fallbackErr != nil {
 				return fallbackErr
 			}
+			reportWatchdog("fragment payload", err)
 			return err
 		}
 
@@ -540,6 +567,52 @@ func readExact(ctx context.Context, conn net.Conn, p []byte, timeout time.Durati
 			return ctx.Err()
 		}
 		return fmt.Errorf("read %d bytes: %w", len(p), err)
+	}
+	return nil
+}
+
+// readExactIdle reads exactly len(p) bytes while applying an inactivity
+// deadline to each individual network read. Unlike a single deadline around
+// io.ReadFull, this permits a fragmented TCP read to make slow but continuous
+// progress without disabling the inactivity watchdog.
+func readExactIdle(ctx context.Context, conn net.Conn, p []byte, idleTimeout time.Duration) error {
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
+	defer stopCancel()
+
+	want := len(p)
+	for len(p) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		deadline := time.Now().Add(idleTimeout)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			return fmt.Errorf("set read deadline: %w", err)
+		}
+		if err := ctx.Err(); err != nil {
+			_ = conn.SetReadDeadline(time.Now())
+			return err
+		}
+
+		n, err := conn.Read(p)
+		if n > 0 {
+			p = p[n:]
+		}
+		if len(p) == 0 {
+			return nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("read %d bytes: %w", want, err)
+		}
+		if n == 0 {
+			return fmt.Errorf("read %d bytes: %w", want, io.ErrNoProgress)
+		}
 	}
 	return nil
 }

@@ -406,11 +406,10 @@ func (c *Client) receive(
 
 			if !mediaSeen {
 				mediaSeen = true
-				fallbackTimer.Stop()
 
 				if c.cfg.Debug {
 					c.log.Printf(
-						"[STREAM] media activity detected; 0x2101 fallback cancelled",
+						"[STREAM] media activity detected; 0x2101 fallback supressed",
 					)
 				}
 			}

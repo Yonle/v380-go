@@ -46,6 +46,7 @@ preparedist() {
 
 	mkdir -p -- "$distdir"
 	cp -- ../LICENSE "$distdir/"
+	cp -r -- ../doc "$distdir/"
 	cp -- ../README.md "$distdir/"
 }
 
@@ -54,6 +55,7 @@ compile() {
 	local arch="$2"
 	local distdir="$progname-$os-$arch"
 	local winex=""
+	local FAIL=0
 
 	if [ "$os" = "windows" ]; then
 		winex=".exe"
@@ -61,9 +63,14 @@ compile() {
 
 	echo "--- Compiling for $os/$arch platform"
 
-	if ! CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
-		go build -o "$distdir/$progname$winex" ../cmd/v380/; then
+	env CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+		go build -o "$distdir/v380-go$winex" ../cmd/v380/ || FAIL=1
 
+	[ "$FAIL" != "1" ] && \
+	  env CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+	    go build -o "$distdir/v380-http$winex" ../cmd/v380-http/ || FAIL=1
+
+	if [ "$FAIL" == "1" ]; then
 		echo "--- Compilation failed for $os/$arch. Destroying distdir..."
 		rm -rf -- "$distdir"
 	fi
@@ -78,7 +85,7 @@ maketarballs() {
 		case "$distdir" in
 			*-windows-*)
 				echo "--- Making zip ${distdir}.zip"
-				zip -rq -- "${distdir}.zip" "$distdir"
+				zip -rq "${distdir}.zip" -- "$distdir"
 				;;
 
 			*)
@@ -119,7 +126,7 @@ close() {
 }
 
 crosscompile() {
-	go tool dist list | grep -E '^(windows|linux|darwin|dragonfly|freebsd|netbsd|openbsd|plan9)/(386|amd64|arm|arm64|loong64|riscv64)$' | while IFS=/ read os arch; do
+	go tool dist list | grep -E '^(windows|linux|openbsd|netbsd|freebsd|darwin)/(386|amd64|arm|arm64|loong64|riscv64)$' | while IFS=/ read os arch; do
 		preparedist $os $arch
 		compile $os $arch
 	done

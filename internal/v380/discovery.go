@@ -1,3 +1,5 @@
+//go:build !windows
+
 package v380
 
 import (

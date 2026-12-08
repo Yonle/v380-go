@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -145,8 +146,25 @@ func (s *httpService) Handler() http.Handler {
 		mux.Handle("/"+alias+"/control", cameraControlHandler{camera: camera})
 		mux.Handle("/"+alias, cameraHandler{camera: camera})
 	}
+
+	mux.HandleFunc("/cameras", s.handleCameras)
 	mux.HandleFunc("/", s.handleIndex)
 	return mux
+}
+
+func (s *httpService) handleCameras(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+
+	for alias, _ := range s.cameras.byAlias {
+		if _, err := fmt.Fprintln(w, alias); err != nil {
+			return
+		}
+	}
 }
 
 type cameraHandler struct {

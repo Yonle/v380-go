@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -27,12 +28,13 @@ func main() {
 	password := fs.String("password", "", "camera password (or use V380_PASSWORD environment variable)")
 	fps := fs.Int("fps", 4, "fallback/default video frame rate")
 	debug := fs.Bool("debug", false, "enable protocol debug logs on stderr")
+	control := fs.Bool("control", false, "enable interactive keyboard camera controls")
 	_ = fs.Parse(os.Args[1:])
 
 	if *deviceID > uint(^uint32(0)) {
 		fatalf("device ID is larger than uint32")
 	}
-	logger := log.New(os.Stderr, "", log.LstdFlags|log.Lmicroseconds)
+	logger := log.New(crlfWriter{w: os.Stderr}, "", log.LstdFlags|log.Lmicroseconds)
 	passwordValue := *password
 	if passwordValue == "" {
 		passwordValue = os.Getenv("V380_PASSWORD")
@@ -49,8 +51,17 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
 	client := v380.NewClient(cfg, logger)
-	if err := client.Run(ctx, os.Stdout); err != nil && err != context.Canceled {
+	var err error
+
+	if *control {
+		err = runWithKeyboardControl(ctx, client, logger)
+	} else {
+		err = client.Run(ctx, os.Stdout)
+	}
+
+	if err != nil && !errors.Is(err, context.Canceled) {
 		fatalf("%v", err)
 	}
 }

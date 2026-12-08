@@ -140,18 +140,7 @@ func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()
 		return err
 	}
 	mux.SetDimensions(streamInfo.Width, streamInfo.Height)
-	// Device-version >30 V380Decoder cameras expose the 0x1A audio stream as
-	// raw G.711 A-law (PCMA), 8 kHz, mono. Declare this before the Matroska
-	// Tracks element is emitted; Matroska tracks cannot be added afterward.
-	if version > 30 {
-		//if err := mux.SetAudioFormat(8000, 1, 8); err != nil {
-		//	return fmt.Errorf("configure audio track: %w", err)
-		//}
 
-		if err := mux.SetAudioFormat(8000, 1, 16); err != nil {
-			return fmt.Errorf("configure PCM audio track: %w", err)
-		}
-	}
 	c.log.Printf("[STREAM] login OK commVersion=%d size=%dx%d maxPacket=%d audio=%dHz/%dbit/%dch",
 		streamInfo.CommunicationVersion, streamInfo.Width, streamInfo.Height,
 		streamInfo.MaxPacketSize, streamInfo.AudioFrequency, streamInfo.AudioBits, streamInfo.AudioChannels)
@@ -429,7 +418,7 @@ func (c *Client) receive(
 			continue
 		}
 
-		// 0x16: legacy IMA ADPCM audio.
+		// 0x16: IMA ADPCM audio.
 		if fh.Type == 0x16 {
 			const mediaHeaderSize = 16
 
@@ -454,23 +443,26 @@ func (c *Client) receive(
 				}
 			}
 
-			pcm, err := decodeIMAADPCMBlock(audioData)
-			if err != nil {
-				c.log.Printf("[AUDIO] invalid IMA block: %v", err)
-				continue
+			// Identify the audio codec from the actual incoming frame type.
+			// IMA ADPCM uses Microsoft block-aligned encoding.
+			if err := mux.SetIMAADPCMFormat(
+				8000,
+				1,
+				len(audioData),
+			); err != nil {
+				return &outputError{err: fmt.Errorf("configure IMA ADPCM track: %w", err)}
 			}
 
-			if err := mux.WriteAudio(pcm); err != nil {
+			// Preserve the original compressed audio.
+			if err := mux.WriteIMAADPCM(audioData); err != nil {
 				return &outputError{err: err}
 			}
 
 			if c.cfg.Debug {
 				c.log.Printf(
-					"[AUDIO] IMA ADPCM: encrypted=%d compressed=%d PCM=%d samples=%d",
+					"[AUDIO] IMA ADPCM: compressed=%d blockAlign=%d",
 					len(audioData),
-					len(audioData)-4,
-					len(pcm),
-					len(pcm)/2,
+					len(audioData),
 				)
 			}
 
@@ -537,45 +529,29 @@ func (c *Client) receive(
 				return &outputError{err: err}
 			}
 		case 0x1A:
-			// Newer profile: raw G.711 A-law.
-			if deviceVersion <= 30 {
-				c.log.Printf("[AUDIO] unexpected 0x1A on legacy device profile")
-				continue
+			// G.711 A-law (PCMA).
+			// Codec selection is based on the actual incoming media type.
+
+			if err := mux.SetG711ALawFormat(
+				8000,
+				1,
+			); err != nil {
+				return &outputError{err: fmt.Errorf("configure PCMA track: %w", err)}
 			}
 
-			pcm := decodeG711ALaw(frame.Payload)
-
-			if err := mux.WriteAudio(pcm); err != nil {
+			// Preserve the original G.711 A-law payload.
+			if err := mux.WriteG711ALaw(frame.Payload); err != nil {
 				return &outputError{err: err}
 			}
 
 			if c.cfg.Debug {
 				c.log.Printf(
-					"[AUDIO] PCMA decoded: compressed=%d PCM=%d",
+					"[AUDIO] PCMA: compressed=%d",
 					len(frame.Payload),
-					len(pcm),
 				)
 			}
 		}
 	}
-}
-
-func readExact(ctx context.Context, conn net.Conn, p []byte, timeout time.Duration) error {
-	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
-	defer stopCancel()
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetReadDeadline(minTime(time.Now().Add(timeout), deadline))
-	} else {
-		_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	}
-	_, err := io.ReadFull(conn, p)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("read %d bytes: %w", len(p), err)
-	}
-	return nil
 }
 
 // readExactIdle reads exactly len(p) bytes while applying an inactivity
@@ -691,11 +667,4 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	}
-}
-
-func minTime(a, b time.Time) time.Time {
-	if a.Before(b) {
-		return a
-	}
-	return b
 }

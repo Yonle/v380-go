@@ -14,21 +14,22 @@ const (
 	codecUnknown mediaCodec = iota
 	codecMJPEG
 	codecH264
-	codecPCMA // G.711 A-law (PCMA), carried as A_MS/ACM in Matroska.
-	codecPCM  // Signed 16-bit little-endian PCM
-
+	codecPCMA     // G.711 A-law (PCMA), carried as A_MS/ACM in Matroska.
+	codecIMAADPCM // Microsoft IMA ADPCM, carried as A_MS/ACM in Matroska.
 )
 
 type mkvTrackSpec struct {
-	Number     uint64
-	Codec      mediaCodec
-	Width      int
-	Height     int
-	FPS        int
-	AVCC       []byte
-	SampleRate int
-	Channels   int
-	BitDepth   int
+	Number          uint64
+	Codec           mediaCodec
+	Width           int
+	Height          int
+	FPS             int
+	AVCC            []byte
+	SampleRate      int
+	Channels        int
+	BitDepth        int
+	BlockAlign      int
+	SamplesPerBlock int
 }
 
 type mkvWriter struct {
@@ -69,15 +70,26 @@ func newMKVWriter(w io.Writer, tracks ...mkvTrackSpec) (*mkvWriter, error) {
 			if spec.BitDepth != 8 {
 				return nil, fmt.Errorf("PCMA requires 8-bit samples, got %d", spec.BitDepth)
 			}
-		case codecPCM:
+		case codecIMAADPCM:
 			if spec.SampleRate <= 0 || spec.SampleRate > 192000 {
-				return nil, fmt.Errorf("invalid PCM sample rate %d", spec.SampleRate)
+				return nil, fmt.Errorf("invalid IMA ADPCM sample rate %d", spec.SampleRate)
 			}
-			if spec.Channels <= 0 || spec.Channels > 8 {
-				return nil, fmt.Errorf("invalid PCM channel count %d", spec.Channels)
+			if spec.Channels <= 0 || spec.Channels > 2 {
+				return nil, fmt.Errorf("IMA ADPCM supports 1 or 2 channels, got %d", spec.Channels)
 			}
-			if spec.BitDepth != 16 {
-				return nil, fmt.Errorf("PCM requires 16-bit samples, got %d", spec.BitDepth)
+			if spec.BitDepth != 4 {
+				return nil, fmt.Errorf("IMA ADPCM requires 4-bit samples, got %d", spec.BitDepth)
+			}
+			if spec.BlockAlign <= spec.Channels*4 || spec.BlockAlign > 0xffff {
+				return nil, fmt.Errorf("invalid IMA ADPCM block alignment %d", spec.BlockAlign)
+			}
+			expectedSamples := imaADPCMSamplesPerBlock(spec.BlockAlign, spec.Channels)
+			if expectedSamples <= 1 || spec.SamplesPerBlock != expectedSamples {
+				return nil, fmt.Errorf(
+					"invalid IMA ADPCM samples per block %d (expected %d)",
+					spec.SamplesPerBlock,
+					expectedSamples,
+				)
 			}
 		default:
 			return nil, fmt.Errorf("unsupported Matroska codec %d", spec.Codec)
@@ -133,9 +145,9 @@ func newMKVWriter(w io.Writer, tracks ...mkvTrackSpec) (*mkvWriter, error) {
 			trackType = 2
 			codecID = "A_MS/ACM"
 			trackChildren[2] = uintElement(0x83, trackType)
-		case codecPCM:
+		case codecIMAADPCM:
 			trackType = 2
-			codecID = "A_PCM/INT/LIT"
+			codecID = "A_MS/ACM"
 			trackChildren[2] = uintElement(0x83, trackType)
 		}
 
@@ -152,8 +164,14 @@ func newMKVWriter(w io.Writer, tracks ...mkvTrackSpec) (*mkvWriter, error) {
 					uintElement(0x6264, uint64(spec.BitDepth)),   // BitDepth
 				),
 			)
-		case codecPCM:
+		case codecIMAADPCM:
 			trackChildren = append(trackChildren,
+				binaryElement(0x63A2, waveFormatExIMAADPCM(
+					spec.SampleRate,
+					spec.Channels,
+					spec.BlockAlign,
+					spec.SamplesPerBlock,
+				)),
 				master(0xE1,
 					floatElement(0xB5, float64(spec.SampleRate)),
 					uintElement(0x9F, uint64(spec.Channels)),
@@ -264,6 +282,32 @@ func waveFormatExPCMA(sampleRate, channels int) []byte {
 	binary.LittleEndian.PutUint16(out[14:16], bitsPerSample)
 	binary.LittleEndian.PutUint16(out[16:18], 0) // cbSize
 	return out
+}
+
+// WAVEFORMATEX for WAVE_FORMAT_IMA_ADPCM (0x0011). The extra two bytes are
+// wSamplesPerBlock, as required by the Microsoft IMA ADPCM format.
+func waveFormatExIMAADPCM(sampleRate, channels, blockAlign, samplesPerBlock int) []byte {
+	const bitsPerSample = 4
+	avgBytesPerSec := sampleRate * blockAlign / samplesPerBlock
+	out := make([]byte, 20)
+	binary.LittleEndian.PutUint16(out[0:2], 0x0011) // WAVE_FORMAT_IMA_ADPCM
+	binary.LittleEndian.PutUint16(out[2:4], uint16(channels))
+	binary.LittleEndian.PutUint32(out[4:8], uint32(sampleRate))
+	binary.LittleEndian.PutUint32(out[8:12], uint32(avgBytesPerSec))
+	binary.LittleEndian.PutUint16(out[12:14], uint16(blockAlign))
+	binary.LittleEndian.PutUint16(out[14:16], bitsPerSample)
+	binary.LittleEndian.PutUint16(out[16:18], 2) // cbSize
+	binary.LittleEndian.PutUint16(out[18:20], uint16(samplesPerBlock))
+	return out
+}
+
+// imaADPCMSamplesPerBlock returns the number of decoded sample frames per
+// channel in one standard Microsoft IMA ADPCM block.
+func imaADPCMSamplesPerBlock(blockAlign, channels int) int {
+	if channels <= 0 || blockAlign <= channels*4 {
+		return 0
+	}
+	return ((blockAlign - channels*4) * 2 / channels) + 1
 }
 
 func writeFull(w io.Writer, b []byte) error {

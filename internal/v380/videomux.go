@@ -41,11 +41,14 @@ type videoMuxer struct {
 	trackH264 uint64
 	trackJPEG uint64
 
-	hasAudio      bool
-	audioRate     int
-	audioChannels int
-	audioBitDepth int
-	trackAudio    uint64
+	hasAudio             bool
+	audioCodec           mediaCodec
+	audioRate            int
+	audioChannels        int
+	audioBitDepth        int
+	audioBlockAlign      int
+	audioSamplesPerBlock int
+	trackAudio           uint64
 
 	pending  []muxFrame
 	pendingB int
@@ -70,38 +73,78 @@ func (m *videoMuxer) SetDimensions(width, height int) {
 	}
 }
 
-// SetAudioFormat declares the normalized audio output format.
-// All incoming audio codecs must be decoded to signed PCM before WriteAudio.
-func (m *videoMuxer) SetAudioFormat(sampleRate, channels, bitDepth int) error {
+// SetG711ALawFormat declares raw G.711 A-law (PCMA) audio for
+// WriteG711ALaw. The payload is stored unchanged in Matroska.
+func (m *videoMuxer) SetG711ALawFormat(sampleRate, channels int) error {
+	return m.setAudioFormat(codecPCMA, sampleRate, channels, 8, 0, 0)
+}
+
+// SetIMAADPCMFormat declares standard Microsoft IMA ADPCM audio for
+// WriteIMAADPCM. blockAlign is the byte size of one encoded ADPCM block;
+// samples-per-block is derived from the Microsoft IMA ADPCM block layout.
+func (m *videoMuxer) SetIMAADPCMFormat(sampleRate, channels, blockAlign int) error {
+	samplesPerBlock := imaADPCMSamplesPerBlock(blockAlign, channels)
+	return m.setAudioFormat(codecIMAADPCM, sampleRate, channels, 4, blockAlign, samplesPerBlock)
+}
+
+func (m *videoMuxer) setAudioFormat(codec mediaCodec, sampleRate, channels, bitDepth, blockAlign, samplesPerBlock int) error {
 	if sampleRate <= 0 || sampleRate > 192000 {
 		return fmt.Errorf("invalid audio sample rate %d", sampleRate)
 	}
 	if channels <= 0 || channels > 8 {
 		return fmt.Errorf("invalid audio channel count %d", channels)
 	}
-	if bitDepth != 16 {
-		return fmt.Errorf("PCM output requires 16-bit samples, got %d", bitDepth)
+	switch codec {
+	case codecPCMA:
+		if bitDepth != 8 {
+			return fmt.Errorf("G.711 A-law requires 8-bit samples, got %d", bitDepth)
+		}
+	case codecIMAADPCM:
+		if channels > 2 {
+			return fmt.Errorf("IMA ADPCM supports 1 or 2 channels, got %d", channels)
+		}
+		if bitDepth != 4 {
+			return fmt.Errorf("IMA ADPCM requires 4-bit samples, got %d", bitDepth)
+		}
+		if blockAlign <= channels*4 || blockAlign > 0xffff {
+			return fmt.Errorf("invalid IMA ADPCM block alignment %d", blockAlign)
+		}
+		if samplesPerBlock <= 1 || samplesPerBlock > 0xffff {
+			return fmt.Errorf("invalid IMA ADPCM samples per block %d", samplesPerBlock)
+		}
+	default:
+		return fmt.Errorf("unsupported audio codec %d", codec)
 	}
+
 	if m.writer != nil {
 		if m.hasAudio &&
+			m.audioCodec == codec &&
 			m.audioRate == sampleRate &&
 			m.audioChannels == channels &&
-			m.audioBitDepth == bitDepth {
+			m.audioBitDepth == bitDepth &&
+			m.audioBlockAlign == blockAlign &&
+			m.audioSamplesPerBlock == samplesPerBlock {
 			return nil
 		}
 		return fmt.Errorf("cannot add or change audio track after Matroska header was written")
 	}
 	if m.hasAudio &&
-		(m.audioRate != sampleRate ||
+		(m.audioCodec != codec ||
+			m.audioRate != sampleRate ||
 			m.audioChannels != channels ||
-			m.audioBitDepth != bitDepth) {
+			m.audioBitDepth != bitDepth ||
+			m.audioBlockAlign != blockAlign ||
+			m.audioSamplesPerBlock != samplesPerBlock) {
 		return fmt.Errorf("audio format changed during stream")
 	}
 
 	m.hasAudio = true
+	m.audioCodec = codec
 	m.audioRate = sampleRate
 	m.audioChannels = channels
 	m.audioBitDepth = bitDepth
+	m.audioBlockAlign = blockAlign
+	m.audioSamplesPerBlock = samplesPerBlock
 	return nil
 }
 
@@ -177,31 +220,61 @@ func (m *videoMuxer) writeH264Nals(nals [][]byte, keyHint bool) error {
 	return m.maybeStart(now, false)
 }
 
-// WriteAudio writes one complete S16LE PCM access unit.
-func (m *videoMuxer) WriteAudio(payload []byte) error {
+// WriteG711ALaw writes one or more complete raw G.711 A-law audio frames.
+// The encoded bytes are passed through unchanged; no PCM decoding occurs.
+func (m *videoMuxer) WriteG711ALaw(payload []byte) error {
+	return m.writeAudio(codecPCMA, payload)
+}
+
+// WriteIMAADPCM writes one or more complete Microsoft IMA ADPCM blocks.
+// The encoded bytes are passed through unchanged; no PCM decoding occurs.
+func (m *videoMuxer) WriteIMAADPCM(payload []byte) error {
+	return m.writeAudio(codecIMAADPCM, payload)
+}
+
+func (m *videoMuxer) writeAudio(codec mediaCodec, payload []byte) error {
 	if len(payload) == 0 {
 		return nil
 	}
 	if !m.hasAudio {
-		return fmt.Errorf("audio frame received before SetAudioFormat")
+		return fmt.Errorf("audio frame received before audio format was configured")
+	}
+	if m.audioCodec != codec {
+		return fmt.Errorf("audio writer does not match configured codec (configured=%d, requested=%d)", m.audioCodec, codec)
 	}
 
-	frameSize := m.audioChannels * (m.audioBitDepth / 8)
-	if len(payload)%frameSize != 0 {
-		return fmt.Errorf(
-			"invalid PCM payload size=%d (expected multiples of %d bytes)",
-			len(payload),
-			frameSize,
-		)
+	var sampleFrames uint64
+	switch codec {
+	case codecPCMA:
+		if len(payload)%m.audioChannels != 0 {
+			return fmt.Errorf(
+				"invalid G.711 A-law payload size=%d (expected multiples of %d channels)",
+				len(payload),
+				m.audioChannels,
+			)
+		}
+		sampleFrames = uint64(len(payload) / m.audioChannels)
+	case codecIMAADPCM:
+		if len(payload)%m.audioBlockAlign != 0 {
+			return fmt.Errorf(
+				"invalid IMA ADPCM payload size=%d (expected multiples of %d-byte blocks)",
+				len(payload),
+				m.audioBlockAlign,
+			)
+		}
+		blocks := len(payload) / m.audioBlockAlign
+		sampleFrames = uint64(blocks * m.audioSamplesPerBlock)
+	default:
+		return fmt.Errorf("unsupported audio codec %d", codec)
 	}
 
 	now := time.Now()
 	m.noteStart(now)
-	audioPTS := m.nextAudioPTS(now, uint64(len(payload)/frameSize))
+	audioPTS := m.nextAudioPTS(now, sampleFrames)
 
 	if m.writer != nil {
 		if m.trackAudio == 0 {
-			return fmt.Errorf("received audio without a PCM track")
+			return fmt.Errorf("received audio without a Matroska audio track")
 		}
 		return m.writer.WriteAudio(m.trackAudio, audioPTS, payload)
 	}
@@ -214,7 +287,7 @@ func (m *videoMuxer) WriteAudio(payload []byte) error {
 	}
 
 	frame := muxFrame{
-		codec:    codecPCM,
+		codec:    codec,
 		audio:    append([]byte(nil), payload...),
 		key:      true,
 		audioPTS: audioPTS,
@@ -249,7 +322,7 @@ func (m *videoMuxer) nextAudioPTS(now time.Time, samples uint64) time.Duration {
 		m.audioStartPTS = m.pts(now)
 	}
 
-	pts := m.audioStartPTS + pcmSampleOffset(
+	pts := m.audioStartPTS + audioSampleOffset(
 		m.audioSampleFrames,
 		m.audioRate,
 	)
@@ -258,7 +331,7 @@ func (m *videoMuxer) nextAudioPTS(now time.Time, samples uint64) time.Duration {
 	return pts
 }
 
-func pcmSampleOffset(samples uint64, sampleRate int) time.Duration {
+func audioSampleOffset(samples uint64, sampleRate int) time.Duration {
 	rate := uint64(sampleRate)
 
 	return time.Duration(samples/rate)*time.Second +
@@ -314,11 +387,13 @@ func (m *videoMuxer) maybeStart(now time.Time, force bool) error {
 	if m.hasAudio {
 		m.trackAudio = uint64(len(tracks) + 1)
 		tracks = append(tracks, mkvTrackSpec{
-			Number:     m.trackAudio,
-			Codec:      codecPCM,
-			SampleRate: m.audioRate,
-			Channels:   m.audioChannels,
-			BitDepth:   m.audioBitDepth,
+			Number:          m.trackAudio,
+			Codec:           m.audioCodec,
+			SampleRate:      m.audioRate,
+			Channels:        m.audioChannels,
+			BitDepth:        m.audioBitDepth,
+			BlockAlign:      m.audioBlockAlign,
+			SamplesPerBlock: m.audioSamplesPerBlock,
 		})
 	}
 
@@ -336,8 +411,16 @@ func (m *videoMuxer) maybeStart(now time.Time, force bool) error {
 		m.logger.Printf("[MUX] Matroska initialized: MJPEG %dx%d", m.width, m.height)
 	}
 	if m.trackAudio != 0 {
+		audioCodecName := "unknown"
+		switch m.audioCodec {
+		case codecPCMA:
+			audioCodecName = "G.711 A-law"
+		case codecIMAADPCM:
+			audioCodecName = "IMA ADPCM"
+		}
 		m.logger.Printf(
-			"[MUX] Matroska audio track: PCM S16LE %d Hz, %d channel(s)",
+			"[MUX] Matroska audio track: %s, %d Hz, %d channel(s)",
+			audioCodecName,
 			m.audioRate,
 			m.audioChannels,
 		)
@@ -355,9 +438,12 @@ func (m *videoMuxer) maybeStart(now time.Time, force bool) error {
 
 func (m *videoMuxer) writeFrame(frame muxFrame) error {
 	switch frame.codec {
-	case codecPCM:
+	case codecPCMA, codecIMAADPCM:
 		if m.trackAudio == 0 {
-			return fmt.Errorf("internal mux error: no PCM track declared")
+			return fmt.Errorf("internal mux error: no audio track declared")
+		}
+		if frame.codec != m.audioCodec {
+			return fmt.Errorf("internal mux error: audio frame codec %d does not match track codec %d", frame.codec, m.audioCodec)
 		}
 		return m.writer.WriteAudio(
 			m.trackAudio,

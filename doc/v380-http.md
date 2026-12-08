@@ -107,6 +107,7 @@ Given the example configuration:
 | `/garage/control` | POST | Control the garage camera. |
 | `/` | GET | Available camera aliases. |
 | `/healthz` | GET | Server health information. |
+| `/cameras` | GET | List of camera aliases separated by newline. |
 
 ### Camera streaming
 

@@ -10,6 +10,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/yonle/v380-go/internal/v380"
 )
@@ -17,38 +18,65 @@ import (
 type cameraRuntime struct {
 	alias  string
 	hub    *broadcastHub
+	client *v380.Client
 	cancel context.CancelFunc
 	done   chan struct{}
 
 	mu  sync.RWMutex
 	err error
+
+	logger *log.Logger
+
+	controlMu      sync.Mutex
+	activePTZ      string
+	ptzTimer       *time.Timer
+	ptzGeneration  uint64
+	sirenOn        bool
+	controlsClosed bool
+
+	controlStop chan struct{}
+	controlDone chan struct{}
 }
 
 func startCamera(parent context.Context, cfg cameraConfig) *cameraRuntime {
 	ctx, cancel := context.WithCancel(parent)
 	hub := newBroadcastHub()
-	runtime := &cameraRuntime{
-		alias:  cfg.Alias,
-		hub:    hub,
-		cancel: cancel,
-		done:   make(chan struct{}),
-	}
-
 	logger := logForCamera(cfg.Alias)
 	client := v380.NewClient(cfg.V380, logger)
+
+	runtime := &cameraRuntime{
+		alias:       cfg.Alias,
+		hub:         hub,
+		client:      client,
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		logger:      logger,
+		controlStop: make(chan struct{}),
+		controlDone: make(chan struct{}),
+	}
+
 	go func() {
 		err := client.Run(ctx, hub)
+
+		// Release any active controls when the camera session terminates.
+		runtime.shutdownControls()
+
 		runtime.mu.Lock()
 		runtime.err = err
 		runtime.mu.Unlock()
+
 		hub.Close(err)
+
 		if err != nil && !errors.Is(err, context.Canceled) {
 			logger.Printf("[CAMERA] stopped: %v", err)
 		} else {
 			logger.Printf("[CAMERA] stopped")
 		}
+
 		close(runtime.done)
 	}()
+
+	go runtime.runSirenRefresh()
 
 	return runtime
 }
@@ -114,6 +142,7 @@ func (s *httpService) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealth)
 	for alias, camera := range s.cameras.byAlias {
+		mux.Handle("/"+alias+"/control", cameraControlHandler{camera: camera})
 		mux.Handle("/"+alias, cameraHandler{camera: camera})
 	}
 	mux.HandleFunc("/", s.handleIndex)

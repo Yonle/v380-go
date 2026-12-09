@@ -74,22 +74,19 @@ func TestBroadcastHubCapturesHeaderAndStreamsSplitCluster(t *testing.T) {
 
 	// Feed the rest of the Cluster one byte at a time.
 	// It must not be broadcast until the entire element is available.
-	for i := 4; i < len(cluster); i++ {
+	for i := 4; i < len(cluster)-1; i++ {
 		writeHub(t, hub, []byte{cluster[i]})
 
 		select {
 		case packet := <-sub.C:
-			if i != len(cluster)-1 {
-				t.Fatalf("incomplete Cluster was broadcast after byte %d", i)
-			}
-			if !bytes.Equal(packet, cluster) {
-				t.Fatal("broadcast Cluster differs from original")
-			}
+			t.Fatalf("incomplete Cluster was broadcast after byte %d: %x", i, packet)
 		default:
-			if i == len(cluster)-1 {
-				t.Fatal("complete Cluster was not broadcast")
-			}
 		}
+	}
+
+	writeHub(t, hub, cluster[len(cluster)-1:])
+	if got := receiveElement(t, sub.C); !bytes.Equal(got, cluster) {
+		t.Fatal("broadcast Cluster differs from original")
 	}
 
 	// Subsequent elements should be broadcast normally.
@@ -170,7 +167,7 @@ func TestBroadcastHubLateSubscriberGetsHeaderAndFutureChunks(t *testing.T) {
 	}
 }
 
-func TestBroadcastHubDisconnectsSlowSubscriber(t *testing.T) {
+func TestBroadcastHubBuffersSlowSubscriber(t *testing.T) {
 	hub, _, firstCluster := readyTestHub(t)
 
 	_, sub, err := hub.Subscribe()
@@ -179,22 +176,46 @@ func TestBroadcastHubDisconnectsSlowSubscriber(t *testing.T) {
 	}
 	defer sub.Close()
 
-	// Fill the subscriber queue without consuming any packets.
-	writeHub(t, hub, firstCluster[4:])
+	// Deliberately do not read from the subscriber while publishing more than
+	// the delivery channel can hold. The subscriber must remain connected.
+	const backlogSize = subscriberDeliveryBuffer*4 + 17
+	expected := make([][]byte, 0, backlogSize+1)
 
-	for i := 0; i < subscriberQueueSize; i++ {
-		writeHub(t, hub, testMatroskaCluster(byte(i+2)))
+	writeHub(t, hub, firstCluster[4:])
+	expected = append(expected, firstCluster)
+
+	for i := 0; i < backlogSize; i++ {
+		element := testMatroskaCluster(byte(i + 2))
+		writeHub(t, hub, element)
+		expected = append(expected, element)
 	}
 
 	select {
 	case <-sub.Done:
-		// Expected: the subscriber was disconnected.
+		t.Fatal("slow subscriber was disconnected while chunks were queued")
 	default:
-		t.Fatal("slow subscriber was not disconnected after its queue filled")
 	}
 
-	// The hub must continue accepting media after dropping the subscriber.
-	writeHub(t, hub, testMatroskaCluster(20))
+	// Once the reader catches up, every queued element must arrive in order.
+	for i, want := range expected {
+		got := receiveElement(t, sub.C)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("element %d differs from queued element (got %x, want %x)", i, got, want)
+		}
+	}
+
+	select {
+	case <-sub.Done:
+		t.Fatal("subscriber disconnected after catching up")
+	default:
+	}
+
+	// The subscriber must continue receiving new media after catching up.
+	later := testMatroskaCluster(250)
+	writeHub(t, hub, later)
+	if got := receiveElement(t, sub.C); !bytes.Equal(got, later) {
+		t.Fatal("subscriber did not receive media published after catching up")
+	}
 }
 
 func TestBroadcastHubCloseWakesWaitReady(t *testing.T) {

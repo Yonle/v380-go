@@ -8,9 +8,9 @@ import (
 )
 
 const (
-	subscriberQueueSize = 8
-	maxMatroskaHeader   = 4 << 20
-	maxMatroskaElement  = 64 << 20
+	subscriberDeliveryBuffer = 8
+	maxMatroskaHeader        = 4 << 20
+	maxMatroskaElement       = 64 << 20
 
 	ebmlHeaderID uint64 = 0x1A45DFA3
 	segmentID    uint64 = 0x18538067
@@ -24,8 +24,14 @@ var (
 )
 
 type broadcastSubscriber struct {
-	queue chan []byte
-	done  chan struct{}
+	queueMu sync.Mutex
+	queue   [][]byte
+
+	notify chan struct{}
+	done   chan struct{}
+	out    chan []byte
+
+	closeOnce sync.Once
 }
 
 type broadcastHub struct {
@@ -48,6 +54,90 @@ type streamSubscription struct {
 	Hub  *broadcastHub
 	C    <-chan []byte
 	Done <-chan struct{}
+}
+
+func newBroadcastSubscriber() *broadcastSubscriber {
+	s := &broadcastSubscriber{
+		notify: make(chan struct{}, 1),
+		done:   make(chan struct{}),
+		out:    make(chan []byte, subscriberDeliveryBuffer),
+	}
+
+	go s.run()
+
+	return s
+}
+
+// enqueue adds a chunk without waiting for the subscriber to consume it.
+func (s *broadcastSubscriber) enqueue(chunk []byte) bool {
+	s.queueMu.Lock()
+
+	select {
+	case <-s.done:
+		s.queueMu.Unlock()
+		return false
+	default:
+	}
+
+	s.queue = append(s.queue, chunk)
+	s.queueMu.Unlock()
+
+	// Coalesce notifications. The worker drains the entire queue.
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+
+	return true
+}
+
+// run continuously delivers queued chunks to the subscriber.
+func (s *broadcastSubscriber) run() {
+	defer close(s.out)
+
+	defer func() {
+		s.queueMu.Lock()
+		s.queue = nil
+		s.queueMu.Unlock()
+	}()
+
+	for {
+		s.queueMu.Lock()
+
+		if len(s.queue) > 0 {
+			chunk := s.queue[0]
+			s.queue[0] = nil
+			s.queue = s.queue[1:]
+
+			if len(s.queue) == 0 {
+				s.queue = nil
+			}
+
+			s.queueMu.Unlock()
+
+			select {
+			case s.out <- chunk:
+			case <-s.done:
+				return
+			}
+
+			continue
+		}
+
+		s.queueMu.Unlock()
+
+		select {
+		case <-s.notify:
+		case <-s.done:
+			return
+		}
+	}
+}
+
+func (s *broadcastSubscriber) close() {
+	s.closeOnce.Do(func() {
+		close(s.done)
+	})
 }
 
 func newBroadcastHub() *broadcastHub {
@@ -146,13 +236,7 @@ func (h *broadcastHub) appendElementsLocked(p []byte) error {
 
 func (h *broadcastHub) publishLocked(element []byte) {
 	for id, subscriber := range h.subscribers {
-		select {
-		case <-subscriber.done:
-			delete(h.subscribers, id)
-		case subscriber.queue <- element:
-		default:
-			// A slow HTTP reader must not stall camera reception.
-			close(subscriber.done)
+		if !subscriber.enqueue(element) {
 			delete(h.subscribers, id)
 		}
 	}
@@ -189,16 +273,13 @@ func (h *broadcastHub) Subscribe() ([]byte, *streamSubscription, error) {
 	}
 
 	h.nextID++
-	subscriber := &broadcastSubscriber{
-		queue: make(chan []byte, subscriberQueueSize),
-		done:  make(chan struct{}),
-	}
+	subscriber := newBroadcastSubscriber()
 	h.subscribers[h.nextID] = subscriber
 
 	return h.header, &streamSubscription{
 		id:   h.nextID,
 		Hub:  h,
-		C:    subscriber.queue,
+		C:    subscriber.out,
 		Done: subscriber.done,
 	}, nil
 }
@@ -216,7 +297,7 @@ func (h *broadcastHub) unsubscribe(id uint64) {
 
 	if subscriber, ok := h.subscribers[id]; ok {
 		delete(h.subscribers, id)
-		close(subscriber.done)
+		subscriber.close()
 	}
 }
 
@@ -236,7 +317,7 @@ func (h *broadcastHub) Close(err error) {
 	}
 
 	for id, subscriber := range h.subscribers {
-		close(subscriber.done)
+		subscriber.close()
 		delete(h.subscribers, id)
 	}
 }

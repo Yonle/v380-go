@@ -33,7 +33,7 @@ func run(configPath string, logger *log.Logger) error {
 	defer stopSignals()
 
 	cameras := startCameras(ctx, cfg.Cameras)
-	service := &httpService{cameras: cameras}
+	service := &httpService{cameras: cameras, playerdir: cfg.PlayerDir}
 	server := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           service.Handler(),

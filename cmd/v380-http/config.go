@@ -20,7 +20,8 @@ var aliasPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$`)
 
 type fileConfig struct {
 	Server struct {
-		Listen string `yaml:"listen"`
+		Listen    string `yaml:"listen"`
+		PlayerDir string `yaml:"playerdir"`
 	} `yaml:"server"`
 	Cameras map[string]cameraFileConfig `yaml:"cameras"`
 }
@@ -65,8 +66,9 @@ type cameraConfig struct {
 }
 
 type appConfig struct {
-	Listen  string
-	Cameras []cameraConfig
+	Listen    string
+	PlayerDir string
+	Cameras   []cameraConfig
 }
 
 func loadConfig(path string) (appConfig, error) {
@@ -105,6 +107,11 @@ func loadConfig(path string) (appConfig, error) {
 	}
 	if len(raw.Cameras) == 0 {
 		return appConfig{}, fmt.Errorf("config must define at least one camera")
+	}
+
+	playerdir := strings.TrimSpace(raw.Server.PlayerDir)
+	if playerdir == "" {
+		playerdir = "playerdir/"
 	}
 
 	aliases := make([]string, 0, len(raw.Cameras))
@@ -155,5 +162,5 @@ func loadConfig(path string) (appConfig, error) {
 		})
 	}
 
-	return appConfig{Listen: listen, Cameras: cameras}, nil
+	return appConfig{Listen: listen, PlayerDir: playerdir, Cameras: cameras}, nil
 }

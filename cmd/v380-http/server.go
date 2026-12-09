@@ -136,7 +136,8 @@ func (m *cameraManager) Stop() {
 }
 
 type httpService struct {
-	cameras *cameraManager
+	cameras   *cameraManager
+	playerdir string
 }
 
 func (s *httpService) Handler() http.Handler {
@@ -147,8 +148,15 @@ func (s *httpService) Handler() http.Handler {
 		mux.Handle("/"+alias, cameraHandler{camera: camera})
 	}
 
-	mux.HandleFunc("/cameras", s.handleCameras)
 	mux.HandleFunc("/", s.handleIndex)
+	if s.playerdir != "" {
+		playerFS := http.FileServer(http.Dir(s.playerdir))
+		mux.Handle("/player/", http.StripPrefix("/player/", playerFS))
+		mux.Handle("/player", http.RedirectHandler("/player/", http.StatusMovedPermanently))
+	} else {
+		mux.Handle("/player", http.NotFoundHandler())
+		mux.Handle("/player/", http.NotFoundHandler())
+	}
 	return mux
 }
 

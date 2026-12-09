@@ -418,7 +418,8 @@ func (c *Client) receive(
 			continue
 		}
 
-		// 0x16: IMA ADPCM audio.
+		// 0x16 carries the same 16-byte media header as video. Parse it before
+		// stripping the header so audio uses the camera's shared A/V timestamp.
 		if fh.Type == 0x16 {
 			const mediaHeaderSize = 16
 
@@ -427,8 +428,12 @@ func (c *Client) receive(
 				continue
 			}
 
-			// Remove only the outer media header.
-			audioData := append([]byte(nil), assembled[mediaHeaderSize:]...)
+			frame, err := parseMediaFrame(fh.Type, assembled)
+			if err != nil {
+				c.log.Printf("[AUDIO] invalid IMA ADPCM frame: %v", err)
+				continue
+			}
+			audioData := frame.Payload
 
 			// Decrypt the entire audio payload, including its IMA header.
 			if deviceVersion > 30 {
@@ -454,13 +459,14 @@ func (c *Client) receive(
 			}
 
 			// Preserve the original compressed audio.
-			if err := mux.WriteIMAADPCM(audioData); err != nil {
+			if err := mux.WriteIMAADPCM(audioData, frame.Timestamp); err != nil {
 				return &outputError{err: err}
 			}
 
 			if c.cfg.Debug {
 				c.log.Printf(
-					"[AUDIO] IMA ADPCM: compressed=%d blockAlign=%d",
+					"[AUDIO] IMA ADPCM: timestamp=%d compressed=%d blockAlign=%d",
+					frame.Timestamp,
 					len(audioData),
 					len(audioData),
 				)
@@ -540,7 +546,7 @@ func (c *Client) receive(
 			}
 
 			// Preserve the original G.711 A-law payload.
-			if err := mux.WriteG711ALaw(frame.Payload); err != nil {
+			if err := mux.WriteG711ALaw(frame.Payload, frame.Timestamp); err != nil {
 				return &outputError{err: err}
 			}
 

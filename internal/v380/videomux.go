@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strings"
 	"time"
 )
 
@@ -38,8 +39,10 @@ type videoMuxer struct {
 	cameraOriginPTS    time.Duration
 
 	hasH264   bool
+	hasHEVC   bool
 	hasJPEG   bool
 	trackH264 uint64
+	trackHEVC uint64
 	trackJPEG uint64
 
 	hasAudio             bool
@@ -186,21 +189,55 @@ func (m *videoMuxer) WriteH264(annexB []byte, keyHint bool, cameraTS uint64) err
 	return m.writeH264Nals(nals, keyHint, cameraTS)
 }
 
-func (m *videoMuxer) WriteAlternateVideo(annexB []byte, keyHint bool, cameraTS uint64) error {
+// WriteH265 accepts V380 frame types 0x28/0x29, whose payloads are HEVC Annex-B.
+func (m *videoMuxer) WriteH265(annexB []byte, keyHint bool, cameraTS uint64) error {
 	nals, err := splitAnnexB(annexB)
 	if err != nil {
-		return fmt.Errorf("alternate video frame: %w", err)
+		return fmt.Errorf("H.265 frame: %w", err)
 	}
-	for _, n := range nals {
-		if len(n) == 0 {
-			continue
+	return m.writeH265Nals(nals, keyHint, cameraTS)
+}
+
+// WriteAlternateVideo is kept as a compatibility wrapper; V380Decoder identifies
+// both alternate frame types as H.265.
+func (m *videoMuxer) WriteAlternateVideo(annexB []byte, keyHint bool, cameraTS uint64) error {
+	return m.WriteH265(annexB, keyHint, cameraTS)
+}
+
+func (m *videoMuxer) writeH265Nals(nals [][]byte, keyHint bool, cameraTS uint64) error {
+	if len(nals) == 0 {
+		return fmt.Errorf("H.265 frame contains no NAL units")
+	}
+	for _, nal := range nals {
+		if len(nal) < 2 {
+			return fmt.Errorf("H.265 NAL unit is shorter than its two-byte header")
 		}
-		nt := (n[0] >> 1) & 0x3f
-		if nt == 32 || nt == 33 || nt == 34 {
-			return fmt.Errorf("V380 alternate-video type appears to be HEVC (NAL type %d); HEVC Matroska CodecPrivate is not implemented yet", nt)
+		if nal[0]&0x80 != 0 || nal[1]&0x07 == 0 {
+			return fmt.Errorf("invalid H.265 NAL header (first bytes %02x %02x)", nal[0], nal[1])
 		}
 	}
-	return m.writeH264Nals(nals, keyHint, cameraTS)
+
+	now := time.Now()
+	m.noteStart(now)
+	pts, err := m.cameraPTS(cameraTS, now)
+	if err != nil {
+		return fmt.Errorf("H.265 timestamp: %w", err)
+	}
+	key := keyHint || isHEVCKeyframe(nals)
+	if m.writer != nil {
+		if m.trackHEVC == 0 {
+			return fmt.Errorf("received H.265 after Matroska header was written without an HEVC track")
+		}
+		return m.writeH265Sample(nals, key, pts)
+	}
+
+	size := totalNALBytes(nals)
+	if size > maxPendingBytes-m.pendingB {
+		return fmt.Errorf("video startup probe exceeded %d MiB before HEVC VPS/SPS/PPS arrived", maxPendingBytes/(1024*1024))
+	}
+	m.appendPending(muxFrame{codec: codecHEVC, nals: cloneNALs(nals), key: key, pts: pts}, size)
+	m.hasHEVC = true
+	return m.maybeStart(now, false)
 }
 
 func (m *videoMuxer) writeH264Nals(nals [][]byte, keyHint bool, cameraTS uint64) error {
@@ -369,42 +406,96 @@ func (m *videoMuxer) maybeStart(now time.Time, force bool) error {
 		return nil
 	}
 
-	var sps, pps []byte
+	var h264SPS, h264PPS []byte
+	var hevcVPS, hevcSPS, hevcPPS []byte
 	for _, frame := range m.pending {
-		if frame.codec != codecH264 {
-			continue
-		}
-		fsps, fpps := h264ParameterSets(frame.nals)
-		if sps == nil && fsps != nil {
-			sps = fsps
-		}
-		if pps == nil && fpps != nil {
-			pps = fpps
+		switch frame.codec {
+		case codecH264:
+			fsps, fpps := h264ParameterSets(frame.nals)
+			if h264SPS == nil && fsps != nil {
+				h264SPS = fsps
+			}
+			if h264PPS == nil && fpps != nil {
+				h264PPS = fpps
+			}
+		case codecHEVC:
+			fvps, fsps, fpps := hevcParameterSets(frame.nals)
+			if hevcVPS == nil && fvps != nil {
+				hevcVPS = fvps
+			}
+			if hevcSPS == nil && fsps != nil {
+				hevcSPS = fsps
+			}
+			if hevcPPS == nil && fpps != nil {
+				hevcPPS = fpps
+			}
 		}
 	}
-	h264Ready := len(sps) > 0 && len(pps) > 0
+	h264Ready := len(h264SPS) > 0 && len(h264PPS) > 0
+	hevcReady := len(hevcVPS) > 0 && len(hevcSPS) > 0 && len(hevcPPS) > 0
 	probeExpired := force || now.Sub(m.started) >= muxProbeWindow
 
+	if m.hasH264 && !h264Ready {
+		if force {
+			return fmt.Errorf("stream ended before AVC SPS/PPS arrived; buffered %d bytes", m.pendingB)
+		}
+		return nil
+	}
+	if m.hasHEVC && !hevcReady {
+		if force {
+			return fmt.Errorf("stream ended before HEVC VPS/SPS/PPS arrived; buffered %d bytes", m.pendingB)
+		}
+		return nil
+	}
+
+	videoTypeCount := 0
+	if m.hasH264 {
+		videoTypeCount++
+	}
+	if m.hasHEVC {
+		videoTypeCount++
+	}
+	if m.hasJPEG {
+		videoTypeCount++
+	}
+	if videoTypeCount == 0 {
+		return nil
+	}
+	// Preserve the startup probe: wait for a second video format unless the
+	// probe window expires, allowing the Matroska track table to include all seen tracks.
+	if !probeExpired && videoTypeCount < 2 {
+		return nil
+	}
+
 	var tracks []mkvTrackSpec
-	switch {
-	case m.hasH264 && h264Ready && (m.hasJPEG || probeExpired):
-		avcc := makeAVCC(sps, pps)
+	if m.hasH264 {
+		avcc := makeAVCC(h264SPS, h264PPS)
 		if len(avcc) == 0 {
 			return fmt.Errorf("could not build AVCDecoderConfigurationRecord from SPS/PPS")
 		}
-		tracks = append(tracks, mkvTrackSpec{Number: 1, Codec: codecH264, Width: m.width, Height: m.height, FPS: m.fps, AVCC: avcc})
-		m.trackH264 = 1
-		if m.hasJPEG {
-			m.trackJPEG = uint64(len(tracks) + 1)
-			tracks = append(tracks, mkvTrackSpec{Number: m.trackJPEG, Codec: codecMJPEG, Width: m.width, Height: m.height, FPS: m.fps})
+		m.trackH264 = uint64(len(tracks) + 1)
+		tracks = append(tracks, mkvTrackSpec{
+			Number: m.trackH264, Codec: codecH264,
+			Width: m.width, Height: m.height, FPS: m.fps, AVCC: avcc,
+		})
+	}
+	if m.hasHEVC {
+		hvcc, err := buildHEVCCodecPrivate(hevcVPS, hevcSPS, hevcPPS)
+		if err != nil {
+			return fmt.Errorf("build HEVCDecoderConfigurationRecord: %w", err)
 		}
-	case !m.hasH264 && m.hasJPEG && probeExpired:
-		tracks = append(tracks, mkvTrackSpec{Number: 1, Codec: codecMJPEG, Width: m.width, Height: m.height, FPS: m.fps})
-		m.trackJPEG = 1
-	case force && m.hasH264 && !h264Ready:
-		return fmt.Errorf("stream ended before AVC SPS/PPS arrived; buffered %d bytes", m.pendingB)
-	default:
-		return nil
+		m.trackHEVC = uint64(len(tracks) + 1)
+		tracks = append(tracks, mkvTrackSpec{
+			Number: m.trackHEVC, Codec: codecHEVC,
+			Width: m.width, Height: m.height, FPS: m.fps, HVCC: hvcc,
+		})
+	}
+	if m.hasJPEG {
+		m.trackJPEG = uint64(len(tracks) + 1)
+		tracks = append(tracks, mkvTrackSpec{
+			Number: m.trackJPEG, Codec: codecMJPEG,
+			Width: m.width, Height: m.height, FPS: m.fps,
+		})
 	}
 
 	if m.hasAudio {
@@ -425,14 +516,17 @@ func (m *videoMuxer) maybeStart(now time.Time, force bool) error {
 		return err
 	}
 	m.writer = writer
-	switch {
-	case m.trackH264 != 0 && m.trackJPEG != 0:
-		m.logger.Printf("[MUX] Matroska initialized: AVC + MJPEG tracks (%dx%d)", m.width, m.height)
-	case m.trackH264 != 0:
-		m.logger.Printf("[MUX] Matroska initialized: H.264/AVC %dx%d", m.width, m.height)
-	default:
-		m.logger.Printf("[MUX] Matroska initialized: MJPEG %dx%d", m.width, m.height)
+	var videoCodecs []string
+	if m.trackH264 != 0 {
+		videoCodecs = append(videoCodecs, "AVC")
 	}
+	if m.trackHEVC != 0 {
+		videoCodecs = append(videoCodecs, "HEVC")
+	}
+	if m.trackJPEG != 0 {
+		videoCodecs = append(videoCodecs, "MJPEG")
+	}
+	m.logger.Printf("[MUX] Matroska initialized: %s video track(s) (%dx%d)", strings.Join(videoCodecs, " + "), m.width, m.height)
 	if m.trackAudio != 0 {
 		audioCodecName := "unknown"
 		switch m.audioCodec {
@@ -491,15 +585,27 @@ func (m *videoMuxer) writeFrame(frame muxFrame) error {
 		}
 		return m.writeH264Sample(frame.nals, frame.key, frame.pts)
 
+	case codecHEVC:
+		if m.trackHEVC == 0 {
+			return fmt.Errorf("internal mux error: no HEVC track declared")
+		}
+		return m.writeH265Sample(frame.nals, frame.key, frame.pts)
+
 	default:
 		return fmt.Errorf("unsupported pending media codec %d", frame.codec)
 	}
 }
 
 func (m *videoMuxer) writeH264Sample(nals [][]byte, keyHint bool, pts time.Duration) error {
-	sample := annexBToAVCC(nals)
+	sample := annexBToLengthPrefixed(nals)
 	key := keyHint || isH264Keyframe(nals)
 	return m.writer.WriteVideo(m.trackH264, pts, sample, key)
+}
+
+func (m *videoMuxer) writeH265Sample(nals [][]byte, keyHint bool, pts time.Duration) error {
+	sample := annexBToLengthPrefixed(nals)
+	key := keyHint || isHEVCKeyframe(nals)
+	return m.writer.WriteVideo(m.trackHEVC, pts, sample, key)
 }
 
 func (m *videoMuxer) Close() error {

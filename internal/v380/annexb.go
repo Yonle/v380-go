@@ -88,6 +88,12 @@ func makeAVCC(sps, pps []byte) []byte {
 }
 
 func annexBToAVCC(nals [][]byte) []byte {
+	return annexBToLengthPrefixed(nals)
+}
+
+// annexBToLengthPrefixed converts Annex-B NAL units to four-byte length-prefixed
+// samples. AVC and HEVC use the same sample framing in Matroska.
+func annexBToLengthPrefixed(nals [][]byte) []byte {
 	var out []byte
 	var size [4]byte
 	for _, n := range nals {

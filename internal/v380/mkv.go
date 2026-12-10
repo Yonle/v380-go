@@ -14,6 +14,7 @@ const (
 	codecUnknown mediaCodec = iota
 	codecMJPEG
 	codecH264
+	codecHEVC
 	codecPCMA     // G.711 A-law (PCMA), carried as A_MS/ACM in Matroska.
 	codecIMAADPCM // Microsoft IMA ADPCM, carried as A_MS/ACM in Matroska.
 )
@@ -25,6 +26,7 @@ type mkvTrackSpec struct {
 	Height          int
 	FPS             int
 	AVCC            []byte
+	HVCC            []byte
 	SampleRate      int
 	Channels        int
 	BitDepth        int
@@ -59,6 +61,10 @@ func newMKVWriter(w io.Writer, tracks ...mkvTrackSpec) (*mkvWriter, error) {
 		case codecH264:
 			if len(spec.AVCC) == 0 {
 				return nil, fmt.Errorf("H.264 Matroska track requires SPS/PPS CodecPrivate")
+			}
+		case codecHEVC:
+			if len(spec.HVCC) == 0 {
+				return nil, fmt.Errorf("HEVC Matroska track requires VPS/SPS/PPS CodecPrivate")
 			}
 		case codecPCMA:
 			if spec.SampleRate <= 0 || spec.SampleRate > 192000 {
@@ -141,6 +147,8 @@ func newMKVWriter(w io.Writer, tracks ...mkvTrackSpec) (*mkvWriter, error) {
 			codecID = "V_MJPEG"
 		case codecH264:
 			codecID = "V_MPEG4/ISO/AVC"
+		case codecHEVC:
+			codecID = "V_MPEGH/ISO/HEVC"
 		case codecPCMA:
 			trackType = 2
 			codecID = "A_MS/ACM"
@@ -155,6 +163,8 @@ func newMKVWriter(w io.Writer, tracks ...mkvTrackSpec) (*mkvWriter, error) {
 		switch spec.Codec {
 		case codecH264:
 			trackChildren = append(trackChildren, binaryElement(0x63A2, spec.AVCC))
+		case codecHEVC:
+			trackChildren = append(trackChildren, binaryElement(0x63A2, spec.HVCC))
 		case codecPCMA:
 			trackChildren = append(trackChildren,
 				binaryElement(0x63A2, waveFormatExPCMA(spec.SampleRate, spec.Channels)),
@@ -179,7 +189,7 @@ func newMKVWriter(w io.Writer, tracks ...mkvTrackSpec) (*mkvWriter, error) {
 				),
 			)
 		}
-		if spec.Codec == codecMJPEG || spec.Codec == codecH264 {
+		if spec.Codec == codecMJPEG || spec.Codec == codecH264 || spec.Codec == codecHEVC {
 			width, height := spec.Width, spec.Height
 			if width <= 0 {
 				width = 1280

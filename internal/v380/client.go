@@ -567,12 +567,8 @@ func (c *Client) receive(
 				return &outputError{err: err}
 			}
 		case 0x28, 0x29:
-			// These are the firmware's alternate-video types. The original client
-			// forwards their Annex-B payload unchanged, but the source does not
-			// establish whether they are AVC or HEVC. Only accept them when the
-			// payload proves it is AVC; otherwise fail loudly instead of tagging
-			// arbitrary bytes as H.264 in the MKV header.
-			if err := mux.WriteAlternateVideo(frame.Payload, fh.Type == 0x28, frame.Timestamp); err != nil {
+			// V380Decoder identifies 0x28/0x29 as H.265; 0x28 is the I-frame type.
+			if err := mux.WriteH265(frame.Payload, fh.Type == 0x28, frame.Timestamp); err != nil {
 				return &outputError{err: err}
 			}
 		case 0x1A:

@@ -21,7 +21,7 @@ func TestBuildAuthRequestLANLayout(t *testing.T) {
 	if p[8] != 31 {
 		t.Fatalf("version byte=%d", p[8])
 	}
-	if got := binary.LittleEndian.Uint32(p[9:13]); got != 1 {
+	if got := binary.LittleEndian.Uint32(p[9:13]); got != 10 {
 		t.Fatalf("unknown3=%d", got)
 	}
 	if got := binary.LittleEndian.Uint32(p[13:17]); got != 0x12345678 {
@@ -88,8 +88,19 @@ func TestBuildStreamLoginLANLayout(t *testing.T) {
 	if len(p) != 256 {
 		t.Fatalf("stream login length=%d", len(p))
 	}
-	if getU32(p, 0) != 301 || getU32(p, 4) != 0x12345678 || getU32(p, 8) != 0 || getU16(p, 12) != 20 || getU32(p, 14) != 0xaabbccdd || getU32(p, 22) != 4097 || getU32(p, 26) != 1 {
-		t.Fatalf("stream login command layout mismatch: %x", p[:30])
+
+	if getU32(p, 0) != 301 ||
+		getU32(p, 4) != 0x12345678 ||
+		getU32(p, 8) != 0 ||
+		getU16(p, 12) != 20 ||
+		getU32(p, 14) != 0xaabbccdd ||
+		getU32(p, 22) != 0x1001 ||
+		getU32(p, 26) != 1 {
+		t.Fatalf("stream login command layout mismatch: %x", p[:33])
+	}
+
+	if !bytes.Equal(p[30:33], []byte{0x01, 0x01, 0x01}) {
+		t.Fatalf("stream login bytes 30-32 = %x, want 010101", p[30:33])
 	}
 }
 
@@ -98,7 +109,9 @@ func TestBuildStartStream(t *testing.T) {
 	if len(start) != 256 || getU32(start, 0) != 303 || getU16(start, 4) != 0x3001 {
 		t.Fatal("bad 303 request")
 	}
-	if len(media) != 16 || getU32(media, 0) != 0x2101 || getU32(media, 8) != 0x1000 {
+	if len(media) != 16 ||
+		getU32(media, 0) != 0x2101 ||
+		getU32(media, 8) != 0x1001 {
 		t.Fatal("bad 0x2101 request")
 	}
 }

@@ -3,16 +3,20 @@ package v380
 import (
 	"encoding/binary"
 	"fmt"
+	"time"
 )
 
 const (
-	cmdAuthRequest  = 1167
-	cmdAuthResponse = 1168
-	cmdStreamLogin  = 301
-	cmdStartStream  = 303
-	cmdStartMedia   = 0x2101
-	cmdFlowAck      = 0x138D
-	fragmentMagic   = 0x7F
+	cmdAuthRequest     = 1167
+	cmdAuthResponse    = 1168
+	cmdSessionRequest  = 377
+	cmdSessionResponse = 477
+	cmdStreamLogin     = 301
+	cmdStartStream     = 303
+	cmdStartMedia      = 0x2101
+	cmdFlowAck         = 0x138D
+	cmdHeartbeat       = 188
+	fragmentMagic      = 0x7F
 )
 
 func putU16(b []byte, off int, v uint16) { binary.LittleEndian.PutUint16(b[off:off+2], v) }
@@ -27,8 +31,10 @@ func buildAuthRequest(deviceID uint32, username string, encryptedPassword []byte
 	putU32(p, 0, cmdAuthRequest)
 	putU32(p, 4, 120)
 	p[8] = 31
-	putU32(p, 9, 1)
+	putU32(p, 9, 10)
 	putU32(p, 13, deviceID)
+	timestamp := time.Now().Format("2006-01-02 15:04:05")
+	copy(p[17:37], timestamp)
 	user := asciiBytes(username)
 	copy(p[49:81], user[:min(len(user), 32)])
 	copy(p[81:145], encryptedPassword[:min(len(encryptedPassword), 64)])
@@ -42,8 +48,17 @@ func buildStreamLogin(deviceID, ticket uint32) []byte {
 	putU32(p, 8, 0)
 	putU16(p, 12, 20)
 	putU32(p, 14, ticket)
-	putU32(p, 22, 4097) // audio enabled, as in the existing client
-	putU32(p, 26, 1)    // HD quality
+
+	// stream param
+	// 22: Audio toggle (0x1000->OFF; 0x1001->ON). The same as what 0x2101 (cmdStartMedia) accepts
+	// 26: Video quality toggle (0->LO; 1->HI; <none>->LO)
+	// based from PCAP observation
+	putU32(p, 22, 0x1001) // enable audio
+	putU32(p, 26, 1)      // highest video quality
+
+	// Observed fixed bytes in command 301 captures.
+	// Their meaning is still unknown.
+	copy(p[30:33], []byte{0x01, 0x01, 0x01})
 	return p
 }
 
@@ -51,10 +66,40 @@ func buildStartStream() ([]byte, []byte) {
 	start := make([]byte, 256)
 	putU32(start, 0, cmdStartStream)
 	putU16(start, 4, 0x3001)
+
 	media := make([]byte, 16)
 	putU32(media, 0, cmdStartMedia)
-	putU32(media, 8, 0x1000)
+	putU32(media, 8, 0x1001) // 0x1000: video only; 0x1001: with audio
 	return start, media
+}
+
+func buildHeartbeat() []byte {
+	p := make([]byte, 16)
+	putU32(p, 0, cmdHeartbeat)
+	return p
+}
+
+func buildSessionRequest(deviceID, ticket uint32) []byte {
+	p := make([]byte, 256)
+	putU32(p, 0, cmdSessionRequest)
+	putU32(p, 4, deviceID)
+	putU32(p, 8, ticket)
+	return p
+}
+
+func parseSessionResponse(p []byte) error {
+	if len(p) < 8 {
+		return fmt.Errorf("session response too short: %d bytes", len(p))
+	}
+	if got := getU32(p, 0); got != cmdSessionResponse {
+		return fmt.Errorf("unexpected session response command %d", got)
+	}
+
+	result := getU32(p, 4)
+	if result != 1001 {
+		return fmt.Errorf("unexpected session response result %d", result)
+	}
+	return nil
 }
 
 type authResponse struct {

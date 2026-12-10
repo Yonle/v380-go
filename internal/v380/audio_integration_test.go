@@ -120,11 +120,17 @@ func (w *cancelLANClientAfterAudioLog) Write(p []byte) (int, error) {
 }
 
 func serveLANAudioIntegration(ln net.Listener, audioType byte, audioPayload, jpegFrame []byte) error {
-	// Authentication connection.
+	const (
+		deviceID = uint32(1234)
+		ticket   = uint32(0x12345678)
+	)
+
+	// Connection 1: authentication.
 	authConn, err := ln.Accept()
 	if err != nil {
 		return err
 	}
+
 	authReq := make([]byte, 520)
 	if _, err := io.ReadFull(authConn, authReq); err != nil {
 		_ = authConn.Close()
@@ -135,19 +141,47 @@ func serveLANAudioIntegration(ln net.Listener, audioType byte, audioPayload, jpe
 		return fmt.Errorf("auth command = %d, want %d", getU32(authReq, 0), cmdAuthRequest)
 	}
 
-	const ticket = uint32(0x12345678)
 	authResp := make([]byte, 256)
 	putU32(authResp, 0, cmdAuthResponse)
 	putU32(authResp, 4, 1001)
-	authResp[12] = 31 // encrypted media path
+	authResp[12] = 31
 	putU32(authResp, 13, ticket)
+
 	if err := writeAllConn(authConn, authResp); err != nil {
 		_ = authConn.Close()
 		return fmt.Errorf("write auth response: %w", err)
 	}
 	_ = authConn.Close()
 
-	// Stream connection and login.
+	// Connection 2: command 377 session setup and command 188 heartbeat.
+	controlConn, err := ln.Accept()
+	if err != nil {
+		return err
+	}
+	defer controlConn.Close()
+
+	sessionReq := make([]byte, 256)
+	if _, err := io.ReadFull(controlConn, sessionReq); err != nil {
+		return fmt.Errorf("read session request: %w", err)
+	}
+	if got := getU32(sessionReq, 0); got != 377 {
+		return fmt.Errorf("session command = %d, want 377", got)
+	}
+	if got := getU32(sessionReq, 4); got != deviceID {
+		return fmt.Errorf("session device ID = %#x, want %#x", got, deviceID)
+	}
+	if got := getU32(sessionReq, 8); got != ticket {
+		return fmt.Errorf("session ticket = %#x, want %#x", got, ticket)
+	}
+
+	sessionResp := make([]byte, 16)
+	putU32(sessionResp, 0, 477)
+	putU32(sessionResp, 4, 1001)
+	if err := writeAllConn(controlConn, sessionResp); err != nil {
+		return fmt.Errorf("write session response: %w", err)
+	}
+
+	// Connection 3: stream login and media.
 	streamConn, err := ln.Accept()
 	if err != nil {
 		return err
@@ -158,31 +192,71 @@ func serveLANAudioIntegration(ln net.Listener, audioType byte, audioPayload, jpe
 	if _, err := io.ReadFull(streamConn, streamReq); err != nil {
 		return fmt.Errorf("read stream login: %w", err)
 	}
-	if getU32(streamReq, 0) != cmdStreamLogin || getU32(streamReq, 22) != 4097 {
-		return fmt.Errorf("unexpected stream login command/audio flag: command=%d flags=%d", getU32(streamReq, 0), getU32(streamReq, 22))
+
+	if got := getU32(streamReq, 0); got != cmdStreamLogin {
+		return fmt.Errorf("stream login command = %d, want %d", got, cmdStreamLogin)
+	}
+	if got := getU32(streamReq, 4); got != deviceID {
+		return fmt.Errorf("stream device ID = %#x, want %#x", got, deviceID)
+	}
+	if got := getU32(streamReq, 14); got != ticket {
+		return fmt.Errorf("stream ticket = %#x, want %#x", got, ticket)
+	}
+
+	// Command 301:
+	// Offset 22: audio selector (0x1000 off, 0x1001 on).
+	// Offset 26: video quality (0 lowest, 1 high).
+	if got := getU32(streamReq, 22); got != 0x1001 {
+		return fmt.Errorf("stream audio selector = %#x, want 0x1001 (enabled)", got)
+	}
+	if got := getU32(streamReq, 26); got != 1 {
+		return fmt.Errorf("stream video quality = %d, want 1 (high)", got)
+	}
+	if !bytes.Equal(streamReq[30:33], []byte{1, 1, 1}) {
+		return fmt.Errorf("stream bytes 30-32 = %x, want 010101", streamReq[30:33])
 	}
 
 	streamResp := make([]byte, 32)
 	putU32(streamResp, 0, 401)
 	putU32(streamResp, 4, 0)
-	putU16(streamResp, 8, 20) // communication version 20
+	putU16(streamResp, 8, 20)
 	putU32(streamResp, 10, 32)
 	putU32(streamResp, 14, 24)
 	if err := writeAllConn(streamConn, streamResp); err != nil {
 		return fmt.Errorf("write stream login response: %w", err)
 	}
 
+	// Command 303: start stream.
 	start := make([]byte, 256)
 	if _, err := io.ReadFull(streamConn, start); err != nil {
 		return fmt.Errorf("read start-stream request: %w", err)
 	}
-	if getU32(start, 0) != cmdStartStream {
-		return fmt.Errorf("start-stream command = %d, want %d", getU32(start, 0), cmdStartStream)
+	if got := getU32(start, 0); got != cmdStartStream {
+		return fmt.Errorf("start-stream command = %d, want %d", got, cmdStartStream)
+	}
+	if got := getU32(start, 4); got != 0x3001 {
+		return fmt.Errorf("start-stream parameter = %#x, want 0x3001", got)
+	}
+
+	// Command 0x2101: independently select audio mode.
+	mediaMode := make([]byte, 16)
+	if _, err := io.ReadFull(streamConn, mediaMode); err != nil {
+		return fmt.Errorf("read audio-mode command: %w", err)
+	}
+	if got := getU32(mediaMode, 0); got != cmdStartMedia {
+		return fmt.Errorf("audio-mode command = %#x, want %#x", got, cmdStartMedia)
+	}
+	if got := getU32(mediaMode, 8); got != 0x1001 {
+		return fmt.Errorf("audio-mode selector = %#x, want 0x1001 (enabled)", got)
+	}
+	if got := getU32(mediaMode, 12); got != 0 {
+		return fmt.Errorf("audio-mode trailing field = %#x, want 0", got)
 	}
 
 	key := mediaKey(ticket)
 	videoCipher := encryptLANVideoForTest(jpegFrame, key)
 	audioCipher := encryptLANAudioForTest(audioPayload, key)
+
 	if err := writeLANMediaFrame(streamConn, 0x09, 1, videoCipher); err != nil {
 		return fmt.Errorf("write JPEG media frame: %w", err)
 	}
@@ -190,14 +264,13 @@ func serveLANAudioIntegration(ln net.Listener, audioType byte, audioPayload, jpe
 		return fmt.Errorf("write audio media frame type 0x%02x: %w", audioType, err)
 	}
 
-	// The test logger cancels the client immediately after WriteG711ALaw or
-	// WriteIMAADPCM succeeds. The peer should close cleanly without sending a
-	// fallback/control command back to the camera.
+	// The logger cancels the client after the compressed audio reaches the
+	// muxer. There should be no further command sent on the media connection.
 	_ = streamConn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	extra := make([]byte, 16)
 	n, readErr := streamConn.Read(extra)
 	if n > 0 {
-		return fmt.Errorf("unexpected command from client after media: %x", extra[:n])
+		return fmt.Errorf("unexpected post-start command on media connection: %x", extra[:n])
 	}
 	if !errors.Is(readErr, io.EOF) && !errors.Is(readErr, net.ErrClosed) {
 		if readErr == nil {
@@ -205,6 +278,7 @@ func serveLANAudioIntegration(ln net.Listener, audioType byte, audioPayload, jpe
 		}
 		return fmt.Errorf("waiting for client close: %w", readErr)
 	}
+
 	return nil
 }
 

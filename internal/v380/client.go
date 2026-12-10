@@ -41,9 +41,9 @@ func (e *outputError) Error() string { return e.err.Error() }
 func (e *outputError) Unwrap() error { return e.err }
 
 const (
-	streamStartupFallbackDelay  = 3 * time.Second
 	streamReceiveWatchdog       = 3 * time.Second
-	streamStartupReceiveTimeout = streamStartupFallbackDelay + streamReceiveWatchdog
+	streamStartupReceiveTimeout = 6 + streamReceiveWatchdog
+	heartbeatInterval           = 3 * time.Second
 )
 
 func NewClient(cfg Config, logger *log.Logger) *Client {
@@ -107,20 +107,82 @@ func (c *Client) Run(ctx context.Context, stdout io.Writer) (runErr error) {
 	}
 }
 
-func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()) error {
+func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()) (runErr error) {
 	ticket, version, err := c.getAuthTicket(ctx)
 	if err != nil {
 		return fmt.Errorf("auth: %w", err)
 	}
 	c.log.Printf("[AUTH] success ticket=%d deviceVersion=%d", ticket, version)
 
-	conn, err := c.dial(ctx)
+	sessionCtx, cancelSession := context.WithCancel(ctx)
+	defer cancelSession()
+
+	// Command 377 and heartbeat 188 use their own TCP connection.
+	controlConn, err := c.dial(sessionCtx)
+	if err != nil {
+		return fmt.Errorf("session connect: %w", err)
+	}
+	defer controlConn.Close()
+
+	if tcp, ok := controlConn.(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
+		_ = tcp.SetReadBuffer(0x20000)
+		_ = tcp.SetWriteBuffer(0x10000)
+	}
+
+	sessionRequest := buildSessionRequest(c.cfg.DeviceID, ticket)
+	if err := c.writeStream(controlConn, sessionRequest); err != nil {
+		return fmt.Errorf("send command 377: %w", err)
+	}
+
+	// Command 477 is the observed response to command 377.
+	sessionResponse, err := readReply(
+		sessionCtx,
+		controlConn,
+		16,
+		5*time.Second,
+		60*time.Millisecond,
+	)
+	if err != nil {
+		return fmt.Errorf("receive command 477: %w", err)
+	}
+	if err := parseSessionResponse(sessionResponse); err != nil {
+		return err
+	}
+
+	c.log.Printf("[SESSION] control connection established")
+
+	heartbeatErr, heartbeatDone := c.startHeartbeat(
+		sessionCtx,
+		controlConn,
+		cancelSession,
+	)
+
+	// Stop the heartbeat before closing the control connection.
+	// Preserve its error if it was the reason the session stopped.
+	defer func() {
+		cancelSession()
+		<-heartbeatDone
+
+		select {
+		case err := <-heartbeatErr:
+			if runErr == nil || errors.Is(runErr, context.Canceled) {
+				runErr = err
+			}
+		default:
+		}
+	}()
+
+	// Media traffic uses a separate TCP connection.
+	conn, err := c.dial(sessionCtx)
 	if err != nil {
 		return fmt.Errorf("stream connect: %w", err)
 	}
 	defer conn.Close()
+
 	c.setStreamConn(conn)
 	defer c.clearStreamConn(conn)
+
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		_ = tcp.SetNoDelay(true)
 		_ = tcp.SetReadBuffer(0x20000)
@@ -131,19 +193,29 @@ func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()
 	if err := c.writeStream(conn, login); err != nil {
 		return fmt.Errorf("send command 301: %w", err)
 	}
-	resp, err := readReply(ctx, conn, 412, 5*time.Second, 60*time.Millisecond)
+
+	resp, err := readReply(sessionCtx, conn, 412, 5*time.Second, 60*time.Millisecond)
 	if err != nil {
 		return fmt.Errorf("receive command 401: %w", err)
 	}
+
 	streamInfo, err := parseStreamLoginResponse(resp)
 	if err != nil {
 		return err
 	}
+
 	mux.SetDimensions(streamInfo.Width, streamInfo.Height)
 
-	c.log.Printf("[STREAM] login OK commVersion=%d size=%dx%d maxPacket=%d audio=%dHz/%dbit/%dch",
-		streamInfo.CommunicationVersion, streamInfo.Width, streamInfo.Height,
-		streamInfo.MaxPacketSize, streamInfo.AudioFrequency, streamInfo.AudioBits, streamInfo.AudioChannels)
+	c.log.Printf(
+		"[STREAM] login OK commVersion=%d size=%dx%d maxPacket=%d audio=%dHz/%dbit/%dch",
+		streamInfo.CommunicationVersion,
+		streamInfo.Width,
+		streamInfo.Height,
+		streamInfo.MaxPacketSize,
+		streamInfo.AudioFrequency,
+		streamInfo.AudioBits,
+		streamInfo.AudioChannels,
+	)
 
 	var key []byte
 	if version > 30 {
@@ -158,19 +230,60 @@ func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()
 	if err := c.writeStream(conn, start); err != nil {
 		return fmt.Errorf("send command 303: %w", err)
 	}
-
-	c.log.Printf("[STREAM] command 303 sent")
+	if err := c.writeStream(conn, mediaRequest); err != nil {
+		return fmt.Errorf("send command 2101: %w", err)
+	}
 
 	return c.receive(
-		ctx,
+		sessionCtx,
 		conn,
 		mux,
 		version,
 		streamInfo,
 		key,
-		mediaRequest,
 		onMedia,
 	)
+}
+
+func (c *Client) startHeartbeat(
+	ctx context.Context,
+	conn net.Conn,
+	cancel context.CancelFunc,
+) (<-chan error, <-chan struct{}) {
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		ticker := time.NewTicker(heartbeatInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+
+			case <-ticker.C:
+				// Bound a potentially stalled socket write.
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				err := c.writeStream(conn, buildHeartbeat())
+				_ = conn.SetWriteDeadline(time.Time{})
+
+				if err != nil {
+					errCh <- fmt.Errorf("send heartbeat command 188: %w", err)
+					cancel()
+					return
+				}
+
+				if c.cfg.Debug {
+					c.log.Printf("[HEARTBEAT] command 188 sent")
+				}
+			}
+		}
+	}()
+
+	return errCh, done
 }
 
 func (c *Client) setStreamConn(conn net.Conn) {
@@ -234,101 +347,42 @@ func (c *Client) receive(
 	deviceVersion byte,
 	info streamLoginResponse,
 	key []byte,
-	fallbackMediaRequest []byte,
 	onMedia func(),
 ) error {
 	assembler := newFragmentAssembler()
 
-	// Some firmware requires command 0x2101 after command 303.
-	// Only send it if no valid media fragments arrive within 3 seconds.
-	var startupMu sync.Mutex
+	// Allow extra time for the first media fragment to arrive.
+	// After media starts, enforce the shorter inactivity watchdog.
 	mediaSeen := false
 
-	fallbackErr := make(chan error, 1)
-	var fallbackTimer *time.Timer
-	var fallbackDone chan struct{}
-
-	if len(fallbackMediaRequest) > 0 {
-		fallbackDone = make(chan struct{})
-
-		fallbackTimer = time.AfterFunc(streamStartupFallbackDelay, func() {
-			defer close(fallbackDone)
-
-			startupMu.Lock()
-			defer startupMu.Unlock()
-
-			if ctx.Err() != nil || mediaSeen {
-				return
-			}
-
-			c.log.Printf(
-				"[STREAM] no media received within 3s; sending 0x2101 fallback",
-			)
-
-			if err := c.writeStream(conn, fallbackMediaRequest); err != nil {
-				select {
-				case fallbackErr <- err:
-				default:
-				}
-				return
-			}
-
-			c.log.Printf("[STREAM] fallback command 0x2101 sent")
-		})
-
-		defer func() {
-			// If the callback has already started, wait for it to finish
-			// before receive() returns and the connection is closed.
-			if !fallbackTimer.Stop() {
-				<-fallbackDone
-			}
-		}()
-	}
-
-	checkFallbackError := func() error {
-		select {
-		case err := <-fallbackErr:
-			return fmt.Errorf("send fallback command 0x2101: %w", err)
-		default:
-			return nil
-		}
-	}
-
-	// Give startup fallback time to run and the camera another watchdog
-	// interval to respond. After the first accepted media fragment, enforce
-	// the shorter inactivity watchdog.
 	receiveReadTimeout := func() time.Duration {
-		startupMu.Lock()
-		defer startupMu.Unlock()
 		if mediaSeen {
 			return streamReceiveWatchdog
 		}
 		return streamStartupReceiveTimeout
 	}
+
 	reportWatchdog := func(stage string, err error) {
-		startupMu.Lock()
-		active := mediaSeen
-		startupMu.Unlock()
 		var netErr net.Error
-		if active && errors.As(err, &netErr) && netErr.Timeout() {
-			c.log.Printf("[WATCHDOG] no incoming data for %s while reading %s; reconnecting", streamReceiveWatchdog, stage)
+		if mediaSeen && errors.As(err, &netErr) && netErr.Timeout() {
+			c.log.Printf(
+				"[WATCHDOG] no incoming data for %s while reading %s; reconnecting",
+				streamReceiveWatchdog,
+				stage,
+			)
 		}
 	}
 
 	var fragmentCount uint32
 	ackTimer := time.Now()
 	header := make([]byte, 12)
+
 	for {
-		if err := checkFallbackError(); err != nil {
-			return err
-		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+
 		if err := readExactIdle(ctx, conn, header, receiveReadTimeout()); err != nil {
-			if fallbackErr := checkFallbackError(); fallbackErr != nil {
-				return fallbackErr
-			}
 			reportWatchdog("fragment header", err)
 			return err
 		}
@@ -339,9 +393,6 @@ func (c *Client) receive(
 		}
 		payload := make([]byte, int(fh.Length))
 		if err := readExactIdle(ctx, conn, payload, receiveReadTimeout()); err != nil {
-			if fallbackErr := checkFallbackError(); fallbackErr != nil {
-				return fallbackErr
-			}
 			reportWatchdog("fragment payload", err)
 			return err
 		}
@@ -393,24 +444,14 @@ func (c *Client) receive(
 			continue
 		}
 
-		// The first accepted frame fragment establishes that this session is
-		// working. Ignore orphan continuation fragments (Index != 0).
-		if fh.Index == 0 {
-			startupMu.Lock()
-			firstMedia := !mediaSeen
-			if firstMedia {
-				mediaSeen = true
-			}
-			startupMu.Unlock()
+		// The first accepted frame fragment establishes that this session
+		// is working. Ignore orphan continuation fragments (Index != 0).
+		if fh.Index == 0 && !mediaSeen {
+			mediaSeen = true
 
-			if firstMedia {
-				if onMedia != nil {
-					onMedia()
-					onMedia = nil
-				}
-				if fallbackTimer != nil && c.cfg.Debug {
-					c.log.Printf("[STREAM] media activity detected; 0x2101 fallback suppressed")
-				}
+			if onMedia != nil {
+				onMedia()
+				onMedia = nil
 			}
 		}
 

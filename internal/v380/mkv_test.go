@@ -31,7 +31,7 @@ func TestMJPEGMatroskaReadableByFFprobe(t *testing.T) {
 	}
 
 	var mkv bytes.Buffer
-	w, err := newMKVWriter(&mkv, mkvTrackSpec{Number: 1, Codec: codecMJPEG, Width: 32, Height: 24, FPS: 4})
+	w, err := newMKVWriter(&mkv, mkvTrackSpec{Number: 1, Codec: codecMJPEG, Width: 32, Height: 24})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestH264MatroskaReadableByFFprobe(t *testing.T) {
 	}
 	var out bytes.Buffer
 	logger := log.New(io.Discard, "", 0)
-	mux := newVideoMuxer(&out, 32, 24, 4, logger)
+	mux := newVideoMuxer(&out, 32, 24, logger)
 	if err := mux.WriteH264(annexB, true, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestMatroskaCanCarryAVCAndMJPEGTracks(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	mux := newVideoMuxer(&out, 32, 24, 4, log.New(io.Discard, "", 0))
+	mux := newVideoMuxer(&out, 32, 24, log.New(io.Discard, "", 0))
 	if err := mux.WriteJPEG(jpg.Bytes(), 0); err != nil {
 		t.Fatal(err)
 	}

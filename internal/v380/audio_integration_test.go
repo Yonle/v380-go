@@ -85,7 +85,6 @@ func runLANAudioIntegration(t *testing.T, audioType byte, audioPayload []byte) (
 		DeviceID: 1234,
 		Username: "admin",
 		Password: "test",
-		FPS:      4,
 		Debug:    true,
 	}, logger)
 

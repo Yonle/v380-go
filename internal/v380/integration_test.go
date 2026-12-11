@@ -234,7 +234,7 @@ func TestLANHandshakeAndJPEGOutput(t *testing.T) {
 
 	var output bytes.Buffer
 	logger := log.New(io.Discard, "", 0)
-	client := NewClient(Config{IP: "127.0.0.1", Port: port, DeviceID: 1234, Username: "admin", Password: "test", FPS: 4}, logger)
+	client := NewClient(Config{IP: "127.0.0.1", Port: port, DeviceID: 1234, Username: "admin", Password: "test"}, logger)
 	runErr := client.Run(ctx, &output)
 	if !errors.Is(runErr, context.Canceled) {
 		t.Fatalf("Run() error=%v, want context.Canceled", runErr)

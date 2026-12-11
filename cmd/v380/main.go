@@ -27,7 +27,6 @@ func main() {
 	deviceID := fs.Uint("device-id", envUint("V380_DEVICE_ID", 0), "numeric V380 device ID")
 	username := fs.String("username", env("V380_USERNAME", ""), "camera username")
 	password := fs.String("password", "", "camera password (or use V380_PASSWORD environment variable)")
-	fps := fs.Int("fps", 4, "fallback/default video frame rate")
 	debug := fs.Bool("debug", false, "enable protocol debug logs on stderr")
 	control := fs.Bool("control", false, "enable interactive keyboard camera controls")
 	_ = fs.Parse(os.Args[1:])
@@ -56,7 +55,6 @@ func main() {
 		DeviceID: uint32(*deviceID),
 		Username: *username,
 		Password: passwordValue,
-		FPS:      *fps,
 		Debug:    *debug,
 	}
 

@@ -26,7 +26,6 @@ type videoMuxer struct {
 	out    io.Writer
 	width  int
 	height int
-	fps    int
 	logger *log.Logger
 
 	started time.Time
@@ -64,7 +63,7 @@ type videoMuxer struct {
 	pendingB int
 }
 
-func newVideoMuxer(out io.Writer, width, height, fps int, logger *log.Logger) *videoMuxer {
+func newVideoMuxer(out io.Writer, width, height int, logger *log.Logger) *videoMuxer {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
@@ -75,7 +74,6 @@ func newVideoMuxer(out io.Writer, width, height, fps int, logger *log.Logger) *v
 		out:            out,
 		width:          width,
 		height:         height,
-		fps:            fps,
 		logger:         logger,
 		sessionStarted: now,
 	}
@@ -83,6 +81,12 @@ func newVideoMuxer(out io.Writer, width, height, fps int, logger *log.Logger) *v
 
 func (m *videoMuxer) BeginSession() {
 	base := m.timelineEnd()
+
+	// Ensure video timestamps advance across reconnects even when
+	// the previous session's final frame duration is unknown.
+	if m.trackHasOutput[0] && base <= m.lastOutputPTS[0] {
+		base = m.lastOutputPTS[0] + time.Millisecond
+	}
 
 	m.sessionBasePTS = base
 	m.sessionStarted = time.Now()
@@ -511,19 +515,11 @@ func (m *videoMuxer) frameDuration(frame muxFrame) time.Duration {
 		samples := blocks * m.audioSamplesPerBlock
 		return time.Duration(samples) * time.Second / time.Duration(m.audioRate)
 
-	case codecMJPEG, codecH264, codecHEVC:
-		fps := m.fps
-		if fps <= 0 {
-			fps = 4
-		}
-		if fps > 240 {
-			fps = 240
-		}
-
-		return time.Second / time.Duration(fps)
+	default:
+		// Video frame duration is determined by subsequent PTS.
+		// Do not assume a fixed frame rate.
+		return 0
 	}
-
-	return 0
 }
 
 // maybeStart waits briefly before committing the Matroska track table. If both
@@ -604,7 +600,7 @@ func (m *videoMuxer) maybeStart(now time.Time, force bool) error {
 		m.trackH264 = uint64(len(tracks) + 1)
 		tracks = append(tracks, mkvTrackSpec{
 			Number: m.trackH264, Codec: codecH264,
-			Width: m.width, Height: m.height, FPS: m.fps, AVCC: avcc,
+			Width: m.width, Height: m.height, AVCC: avcc,
 		})
 	}
 	if m.hasHEVC {
@@ -615,14 +611,14 @@ func (m *videoMuxer) maybeStart(now time.Time, force bool) error {
 		m.trackHEVC = uint64(len(tracks) + 1)
 		tracks = append(tracks, mkvTrackSpec{
 			Number: m.trackHEVC, Codec: codecHEVC,
-			Width: m.width, Height: m.height, FPS: m.fps, HVCC: hvcc,
+			Width: m.width, Height: m.height, HVCC: hvcc,
 		})
 	}
 	if m.hasJPEG {
 		m.trackJPEG = uint64(len(tracks) + 1)
 		tracks = append(tracks, mkvTrackSpec{
 			Number: m.trackJPEG, Codec: codecMJPEG,
-			Width: m.width, Height: m.height, FPS: m.fps,
+			Width: m.width, Height: m.height,
 		})
 	}
 

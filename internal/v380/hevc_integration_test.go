@@ -54,7 +54,7 @@ func TestHEVCMatroskaReadableAndDecodable(t *testing.T) {
 	}
 
 	var output bytes.Buffer
-	mux := newVideoMuxer(&output, 64, 48, 2, log.New(io.Discard, "", 0))
+	mux := newVideoMuxer(&output, 64, 48, log.New(io.Discard, "", 0))
 	if err := mux.WriteH265(readHEVCFixture(t), true, 0); err != nil {
 		t.Fatalf("WriteH265() error: %v", err)
 	}

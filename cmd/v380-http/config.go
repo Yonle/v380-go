@@ -33,7 +33,6 @@ type cameraFileConfig struct {
 	DeviceID deviceID `yaml:"device_id"`
 	Username string   `yaml:"username"`
 	Password string   `yaml:"password"`
-	FPS      int      `yaml:"fps"`
 	Debug    bool     `yaml:"debug"`
 }
 
@@ -158,9 +157,6 @@ func loadConfig(path string) (appConfig, error) {
 		if entry.Port < 0 || entry.Port > 65535 {
 			return appConfig{}, fmt.Errorf("camera %q has invalid port %d", alias, entry.Port)
 		}
-		if entry.FPS < 0 || entry.FPS > 240 {
-			return appConfig{}, fmt.Errorf("camera %q has invalid fps %d (expected 0-240)", alias, entry.FPS)
-		}
 
 		cameras = append(cameras, cameraConfig{
 			Alias: alias,
@@ -171,7 +167,6 @@ func loadConfig(path string) (appConfig, error) {
 				DeviceID: uint32(entry.DeviceID),
 				Username: entry.Username,
 				Password: entry.Password,
-				FPS:      entry.FPS,
 				Debug:    entry.Debug,
 			},
 		})

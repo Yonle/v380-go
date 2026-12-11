@@ -31,7 +31,6 @@ type Config struct {
 	DeviceID uint32
 	Username string
 	Password string
-	FPS      int
 	Debug    bool
 }
 
@@ -63,9 +62,6 @@ const (
 func NewClient(cfg Config, logger *log.Logger) *Client {
 	if cfg.Port == 0 {
 		cfg.Port = 8800
-	}
-	if cfg.FPS <= 0 {
-		cfg.FPS = 4
 	}
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
@@ -127,7 +123,7 @@ func (c *Client) Run(ctx context.Context, stdout io.Writer) (runErr error) {
 		target = "Cloud dispatch"
 	}
 
-	mux := newVideoMuxer(stdout, 1280, 720, c.cfg.FPS, c.log)
+	mux := newVideoMuxer(stdout, 1280, 720, c.log)
 	defer func() {
 		if err := mux.Close(); err != nil {
 			c.log.Printf("[MUX] close: %v", err)

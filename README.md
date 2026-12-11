@@ -43,7 +43,7 @@ echo
 ./v380 > camera.mkv 2> v380.log
 ```
 
-The equivalent flags are `--ip`, `--port`, `--device-id`, `--username`, `--password`, and `--fps`.
+The equivalent flags are `--ip`, `--port`, `--device-id`, `--username`, and `--password`.
 
 Prefer `V380_PASSWORD` over `--password` because command-line arguments may be visible in process listings.
 

@@ -12,7 +12,6 @@ func newTestMuxer() *videoMuxer {
 		io.Discard,
 		640,
 		480,
-		0,
 		log.New(io.Discard, "", 0),
 	)
 }

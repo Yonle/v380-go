@@ -24,7 +24,6 @@ type mkvTrackSpec struct {
 	Codec           mediaCodec
 	Width           int
 	Height          int
-	FPS             int
 	AVCC            []byte
 	HVCC            []byte
 	SampleRate      int
@@ -197,15 +196,8 @@ func newMKVWriter(w io.Writer, tracks ...mkvTrackSpec) (*mkvWriter, error) {
 			if height <= 0 {
 				height = 720
 			}
-			fps := spec.FPS
-			if fps <= 0 {
-				fps = 4
-			}
-			if fps > 240 {
-				fps = 240
-			}
+
 			trackChildren = append(trackChildren,
-				uintElement(0x23E383, uint64(time.Second/time.Duration(fps))), // DefaultDuration
 				master(0xE0,
 					uintElement(0xB0, uint64(width)),
 					uintElement(0xBA, uint64(height)),

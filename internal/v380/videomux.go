@@ -32,8 +32,14 @@ type videoMuxer struct {
 	started time.Time
 	writer  *mkvWriter
 
-	// Camera timestamps are milliseconds from the camera's shared A/V clock.
-	// Keep this origin for the entire mux lifetime, including TCP reconnects.
+	trackEnd       [2]time.Duration
+	lastOutputPTS  [2]time.Duration
+	trackHasOutput [2]bool
+	sessionBasePTS time.Duration
+	sessionStarted time.Time
+
+	// Camera timestamps share one A/V clock within a media session.
+	// BeginSession establishes a new origin after each reconnect.
 	cameraClockStarted bool
 	cameraOriginTS     uint64
 	cameraOriginPTS    time.Duration
@@ -62,7 +68,43 @@ func newVideoMuxer(out io.Writer, width, height, fps int, logger *log.Logger) *v
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
-	return &videoMuxer{out: out, width: width, height: height, fps: fps, logger: logger}
+
+	now := time.Now()
+
+	return &videoMuxer{
+		out:            out,
+		width:          width,
+		height:         height,
+		fps:            fps,
+		logger:         logger,
+		sessionStarted: now,
+	}
+}
+
+func (m *videoMuxer) BeginSession() {
+	base := m.timelineEnd()
+
+	m.sessionBasePTS = base
+	m.sessionStarted = time.Now()
+
+	m.cameraClockStarted = false
+	m.cameraOriginTS = 0
+	m.cameraOriginPTS = base
+
+	m.logger.Printf("[MUX] new timestamp segment at %s", base)
+}
+
+func (m *videoMuxer) timelineEnd() time.Duration {
+	end := max(m.trackEnd[0], m.trackEnd[1])
+
+	for _, frame := range m.pending {
+		frameEnd := frame.pts + m.frameDuration(frame)
+		if frameEnd > end {
+			end = frameEnd
+		}
+	}
+
+	return end
 }
 
 func (m *videoMuxer) SetDimensions(width, height int) {
@@ -169,7 +211,12 @@ func (m *videoMuxer) WriteJPEG(jpeg []byte, cameraTS uint64) error {
 		if m.trackJPEG == 0 {
 			return fmt.Errorf("received JPEG after Matroska header was written without an MJPEG track")
 		}
-		return m.writer.WriteVideo(m.trackJPEG, pts, jpeg, true)
+		return m.writeFrame(muxFrame{
+			codec: codecMJPEG,
+			jpeg:  jpeg,
+			key:   true,
+			pts:   pts,
+		})
 	}
 
 	if len(jpeg) > maxPendingBytes-m.pendingB {
@@ -228,7 +275,12 @@ func (m *videoMuxer) writeH265Nals(nals [][]byte, keyHint bool, cameraTS uint64)
 		if m.trackHEVC == 0 {
 			return fmt.Errorf("received H.265 after Matroska header was written without an HEVC track")
 		}
-		return m.writeH265Sample(nals, key, pts)
+		return m.writeFrame(muxFrame{
+			codec: codecHEVC,
+			nals:  nals,
+			key:   key,
+			pts:   pts,
+		})
 	}
 
 	size := totalNALBytes(nals)
@@ -252,7 +304,12 @@ func (m *videoMuxer) writeH264Nals(nals [][]byte, keyHint bool, cameraTS uint64)
 		if m.trackH264 == 0 {
 			return fmt.Errorf("received H.264 after Matroska header was written without an AVC track")
 		}
-		return m.writeH264Sample(nals, key, pts)
+		return m.writeFrame(muxFrame{
+			codec: codecH264,
+			nals:  nals,
+			key:   key,
+			pts:   pts,
+		})
 	}
 
 	size := totalNALBytes(nals)
@@ -318,7 +375,12 @@ func (m *videoMuxer) writeAudio(codec mediaCodec, payload []byte, cameraTS uint6
 		if m.trackAudio == 0 {
 			return fmt.Errorf("received audio without a Matroska audio track")
 		}
-		return m.writer.WriteAudio(m.trackAudio, audioPTS, payload)
+		return m.writeFrame(muxFrame{
+			codec: codec,
+			audio: payload,
+			key:   true,
+			pts:   audioPTS,
+		})
 	}
 
 	if len(payload) > maxPendingBytes-m.pendingB {
@@ -345,57 +407,123 @@ func (m *videoMuxer) noteStart(now time.Time) {
 	}
 }
 
+func (m *videoMuxer) noteOutput(
+	track int,
+	pts time.Duration,
+	duration time.Duration,
+) {
+	m.trackHasOutput[track] = true
+	m.lastOutputPTS[track] = pts
+
+	end := pts + duration
+	if end > m.trackEnd[track] {
+		m.trackEnd[track] = end
+	}
+}
+
 func (m *videoMuxer) appendPending(frame muxFrame, size int) {
 	m.pending = append(m.pending, frame)
 	m.pendingB += size
 }
 
-// cameraPTS converts the camera's shared millisecond clock to a Matroska
-// presentation timestamp. The origin is kept for the entire mux lifetime,
-// including TCP reconnects, so a continuous camera clock preserves the outage gap.
+// cameraPTS maps camera timestamps onto the current session's
+// shared A/V timeline. BeginSession rebases the camera clock
+// while preserving the continuous Matroska output timeline.
 func (m *videoMuxer) cameraPTS(cameraTS uint64, receivedAt time.Time) (time.Duration, error) {
-	elapsed := receivedAt.Sub(m.started)
-	if elapsed < 0 {
-		elapsed = 0
-	}
-
-	// A zero timestamp is not usable. Keep legacy/invalid-timestamp cameras
-	// working by falling back to the process-wide monotonic receive timeline.
 	if cameraTS == 0 {
-		return elapsed, nil
+		// Fallback for cameras that provide an unusable timestamp.
+		elapsed := receivedAt.Sub(m.sessionStarted)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		return m.sessionBasePTS + elapsed, nil
 	}
 
 	if !m.cameraClockStarted {
 		m.cameraClockStarted = true
 		m.cameraOriginTS = cameraTS
-		m.cameraOriginPTS = elapsed
-		return elapsed, nil
+		m.cameraOriginPTS = m.sessionBasePTS
+		return m.cameraOriginPTS, nil
 	}
 
-	// A camera reboot or clock reset can move the source timestamp backwards.
-	// Re-anchor at the current process timeline instead of emitting negative PTS
-	// or terminating the stream. Ordinary reconnects do not hit this path.
-	if cameraTS < m.cameraOriginTS {
-		if m.logger != nil {
-			m.logger.Printf(
-				"[MUX] camera timestamp regressed (%d < %d); re-anchoring at %s",
-				cameraTS,
-				m.cameraOriginTS,
-				elapsed,
-			)
+	var delta time.Duration
+
+	if cameraTS >= m.cameraOriginTS {
+		deltaMS := cameraTS - m.cameraOriginTS
+		maxMS := uint64((1<<63 - 1) / int64(time.Millisecond))
+
+		if deltaMS > maxMS {
+			return 0, fmt.Errorf("camera timestamp delta overflows time.Duration: %d ms", deltaMS)
 		}
-		m.cameraOriginTS = cameraTS
-		m.cameraOriginPTS = elapsed
-		return elapsed, nil
+
+		delta = time.Duration(deltaMS) * time.Millisecond
+	} else {
+		deltaMS := m.cameraOriginTS - cameraTS
+		maxMS := uint64((1<<63 - 1) / int64(time.Millisecond))
+
+		if deltaMS > maxMS {
+			return 0, fmt.Errorf("camera timestamp delta overflows time.Duration: %d ms", deltaMS)
+		}
+
+		delta = -time.Duration(deltaMS) * time.Millisecond
 	}
 
-	deltaMS := cameraTS - m.cameraOriginTS
-	maxMS := uint64((1<<63 - 1) / int64(time.Millisecond))
-	if deltaMS > maxMS {
-		return 0, fmt.Errorf("camera timestamp delta overflows time.Duration: %d ms", deltaMS)
+	return m.cameraOriginPTS + delta, nil
+}
+
+func (m *videoMuxer) checkOutputPTS(track int, pts time.Duration) bool {
+	if pts < 0 {
+		m.logger.Printf("[MUX] dropping negative PTS on track %d: %s", track, pts)
+		return false
 	}
 
-	return m.cameraOriginPTS + time.Duration(deltaMS)*time.Millisecond, nil
+	if m.trackHasOutput[track] && pts < m.lastOutputPTS[track] {
+		m.logger.Printf(
+			"[MUX] dropping regressing track %d packet: %s < %s",
+			track,
+			pts,
+			m.lastOutputPTS[track],
+		)
+		return false
+	}
+
+	return true
+}
+
+func (m *videoMuxer) frameDuration(frame muxFrame) time.Duration {
+	switch frame.codec {
+	case codecPCMA:
+		if m.audioRate <= 0 || m.audioChannels <= 0 {
+			return 0
+		}
+
+		samples := len(frame.audio) / m.audioChannels
+		return time.Duration(samples) * time.Second / time.Duration(m.audioRate)
+
+	case codecIMAADPCM:
+		if m.audioRate <= 0 ||
+			m.audioBlockAlign <= 0 ||
+			m.audioSamplesPerBlock <= 0 {
+			return 0
+		}
+
+		blocks := len(frame.audio) / m.audioBlockAlign
+		samples := blocks * m.audioSamplesPerBlock
+		return time.Duration(samples) * time.Second / time.Duration(m.audioRate)
+
+	case codecMJPEG, codecH264, codecHEVC:
+		fps := m.fps
+		if fps <= 0 {
+			fps = 4
+		}
+		if fps > 240 {
+			fps = 240
+		}
+
+		return time.Second / time.Duration(fps)
+	}
+
+	return 0
 }
 
 // maybeStart waits briefly before committing the Matroska track table. If both
@@ -554,46 +682,75 @@ func (m *videoMuxer) maybeStart(now time.Time, force bool) error {
 }
 
 func (m *videoMuxer) writeFrame(frame muxFrame) error {
+	if m.writer == nil {
+		return fmt.Errorf("Matroska writer is not initialized")
+	}
+
+	track := 0
+	var err error
+
 	switch frame.codec {
 	case codecPCMA, codecIMAADPCM:
+		track = 1
+
 		if m.trackAudio == 0 {
 			return fmt.Errorf("internal mux error: no audio track declared")
 		}
 		if frame.codec != m.audioCodec {
-			return fmt.Errorf("internal mux error: audio frame codec %d does not match track codec %d", frame.codec, m.audioCodec)
+			return fmt.Errorf(
+				"internal mux error: audio codec %d does not match track codec %d",
+				frame.codec,
+				m.audioCodec,
+			)
 		}
-		return m.writer.WriteAudio(
-			m.trackAudio,
-			frame.pts,
-			frame.audio,
-		)
+
+		if !m.checkOutputPTS(track, frame.pts) {
+			return nil
+		}
+
+		err = m.writer.WriteAudio(m.trackAudio, frame.pts, frame.audio)
 
 	case codecMJPEG:
 		if m.trackJPEG == 0 {
 			return fmt.Errorf("internal mux error: no MJPEG track declared")
 		}
-		return m.writer.WriteVideo(
-			m.trackJPEG,
-			frame.pts,
-			frame.jpeg,
-			true,
-		)
+		if !m.checkOutputPTS(track, frame.pts) {
+			return nil
+		}
+
+		err = m.writer.WriteVideo(m.trackJPEG, frame.pts, frame.jpeg, true)
 
 	case codecH264:
 		if m.trackH264 == 0 {
 			return fmt.Errorf("internal mux error: no AVC track declared")
 		}
-		return m.writeH264Sample(frame.nals, frame.key, frame.pts)
+		if !m.checkOutputPTS(track, frame.pts) {
+			return nil
+		}
+
+		err = m.writeH264Sample(frame.nals, frame.key, frame.pts)
 
 	case codecHEVC:
 		if m.trackHEVC == 0 {
 			return fmt.Errorf("internal mux error: no HEVC track declared")
 		}
-		return m.writeH265Sample(frame.nals, frame.key, frame.pts)
+		if !m.checkOutputPTS(track, frame.pts) {
+			return nil
+		}
+
+		err = m.writeH265Sample(frame.nals, frame.key, frame.pts)
 
 	default:
 		return fmt.Errorf("unsupported pending media codec %d", frame.codec)
 	}
+
+	if err != nil {
+		return err
+	}
+
+	// Only update timeline state after the packet was successfully written.
+	m.noteOutput(track, frame.pts, m.frameDuration(frame))
+	return nil
 }
 
 func (m *videoMuxer) writeH264Sample(nals [][]byte, keyHint bool, pts time.Duration) error {

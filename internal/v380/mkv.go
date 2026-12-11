@@ -239,13 +239,13 @@ func (m *mkvWriter) writeBlock(track uint64, pts time.Duration, payload []byte, 
 	if m == nil || m.closed {
 		return fmt.Errorf("Matroska writer is closed")
 	}
+	if pts < 0 {
+		return fmt.Errorf("negative Matroska PTS: %s", pts)
+	}
 	if len(payload) == 0 {
 		return nil
 	}
 	ms := pts.Milliseconds()
-	if ms < 0 {
-		ms = 0
-	}
 	flags := byte(0)
 	if keyframe {
 		flags = 0x80

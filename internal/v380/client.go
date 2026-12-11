@@ -117,7 +117,6 @@ func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()
 	sessionCtx, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()
 
-	// Command 377 and heartbeat 188 use their own TCP connection.
 	controlConn, err := c.dial(sessionCtx)
 	if err != nil {
 		return fmt.Errorf("session connect: %w", err)
@@ -152,26 +151,7 @@ func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()
 
 	c.log.Printf("[SESSION] control connection established")
 
-	heartbeatErr, heartbeatDone := c.startHeartbeat(
-		sessionCtx,
-		controlConn,
-		cancelSession,
-	)
-
-	// Stop the heartbeat before closing the control connection.
-	// Preserve its error if it was the reason the session stopped.
-	defer func() {
-		cancelSession()
-		<-heartbeatDone
-
-		select {
-		case err := <-heartbeatErr:
-			if runErr == nil || errors.Is(runErr, context.Canceled) {
-				runErr = err
-			}
-		default:
-		}
-	}()
+	_ = controlConn.Close()
 
 	// Media traffic uses a separate TCP connection.
 	conn, err := c.dial(sessionCtx)
@@ -205,6 +185,7 @@ func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()
 	}
 
 	mux.SetDimensions(streamInfo.Width, streamInfo.Height)
+	mux.BeginSession()
 
 	c.log.Printf(
 		"[STREAM] login OK commVersion=%d size=%dx%d maxPacket=%d audio=%dHz/%dbit/%dch",
@@ -233,6 +214,25 @@ func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()
 	if err := c.writeStream(conn, mediaRequest); err != nil {
 		return fmt.Errorf("send command 2101: %w", err)
 	}
+
+	heartbeatErr, heartbeatDone := c.startHeartbeat(
+		sessionCtx,
+		conn,
+		cancelSession,
+	)
+
+	defer func() {
+		cancelSession()
+		<-heartbeatDone
+
+		select {
+		case err := <-heartbeatErr:
+			if runErr == nil || errors.Is(runErr, context.Canceled) {
+				runErr = err
+			}
+		default:
+		}
+	}()
 
 	return c.receive(
 		sessionCtx,

@@ -33,6 +33,13 @@ cameras:
     device_id: "..."
     username: "admin"
     password: "..."
+
+  garden:
+    source: "cloud"
+    port: 8800
+    device_id: "..."
+    username: "admin"
+    password: "..."
 ```
 
 ### Server settings
@@ -58,6 +65,7 @@ The entry name is its **alias**, which is also used to construct its HTTP endpoi
 | `device_id` | Camera's numeric device ID. |
 | `username` | Camera account username. |
 | `password` | Camera account password. |
+| `source` | Source to connect the camera from (`lan` & `cloud` is accepted. `lan` is default) |
 
 The `device_id` must be a valid non-zero 32-bit unsigned integer. Both decimal and `0x`-prefixed hexadecimal values are accepted.
 
@@ -80,6 +88,13 @@ cameras:
     ip: "192.168.1.102"
     port: 8800
     device_id: 87654321
+    username: "admin"
+    password: "password"
+
+  garden:
+    source: "cloud"
+    port: 8800
+    device_id: 22334455
     username: "admin"
     password: "password"
 

@@ -11,7 +11,21 @@ import (
 	"time"
 )
 
+type Source uint8
+
+const (
+	SourceLAN Source = iota
+	SourceCloud
+)
+
+func u32LEBytes(v uint32) []byte {
+	b := make([]byte, 4)
+	putU32(b, 0, v)
+	return b
+}
+
 type Config struct {
+	Source   Source
 	IP       string
 	Port     int
 	DeviceID uint32
@@ -59,15 +73,58 @@ func NewClient(cfg Config, logger *log.Logger) *Client {
 	return &Client{cfg: cfg, log: logger}
 }
 
+func (c *Client) resolveConnectionTarget(ctx context.Context) error {
+	switch c.cfg.Source {
+	case SourceLAN:
+		return nil
+
+	case SourceCloud:
+		relayIP, err := getCloudRelay(ctx, c.cfg.DeviceID)
+		if err != nil {
+			return fmt.Errorf("cloud relay discovery: %w", err)
+		}
+
+		// Reuse the existing connection configuration.
+		c.cfg.IP = relayIP
+
+		c.log.Printf(
+			"[CLOUD] selected relay %s:%d",
+			c.cfg.IP,
+			c.cfg.Port,
+		)
+
+		return nil
+
+	default:
+		return fmt.Errorf("unsupported stream source %d", c.cfg.Source)
+	}
+}
+
 func (c *Client) Run(ctx context.Context, stdout io.Writer) (runErr error) {
-	if c.cfg.IP == "" || c.cfg.Username == "" || c.cfg.Password == "" {
-		return fmt.Errorf("IP, username and password are required")
+	switch c.cfg.Source {
+	case SourceLAN:
+		if c.cfg.IP == "" {
+			return fmt.Errorf("IP is required for LAN source")
+		}
+	case SourceCloud:
+		// Relay IP is obtained through Cloud dispatch.
+	default:
+		return fmt.Errorf("unsupported stream source %d", c.cfg.Source)
+	}
+
+	if c.cfg.Username == "" || c.cfg.Password == "" {
+		return fmt.Errorf("username and password are required")
 	}
 	if c.cfg.DeviceID == 0 {
 		return fmt.Errorf("device ID must be non-zero")
 	}
 	if stdout == nil {
 		return fmt.Errorf("stdout writer is nil")
+	}
+
+	target := net.JoinHostPort(c.cfg.IP, fmt.Sprint(c.cfg.Port))
+	if c.cfg.Source == SourceCloud {
+		target = "Cloud dispatch"
 	}
 
 	mux := newVideoMuxer(stdout, 1280, 720, c.cfg.FPS, c.log)
@@ -87,7 +144,7 @@ func (c *Client) Run(ctx context.Context, stdout io.Writer) (runErr error) {
 		}
 		attempt++
 		totalAttempts++
-		c.log.Printf("[CONNECT] attempt %d (total=%d) to %s:%d", attempt, totalAttempts, c.cfg.IP, c.cfg.Port)
+		c.log.Printf("[CONNECT] attempt %d (total=%d) to %s", attempt, totalAttempts, target)
 		onMedia := func() { attempt = 0 }
 		err := c.runSession(ctx, mux, onMedia)
 		if ctx.Err() != nil {
@@ -107,53 +164,35 @@ func (c *Client) Run(ctx context.Context, stdout io.Writer) (runErr error) {
 	}
 }
 
-func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()) (runErr error) {
-	ticket, version, err := c.getAuthTicket(ctx)
+func (c *Client) runSession(
+	ctx context.Context,
+	mux *videoMuxer,
+	onMedia func(),
+) (runErr error) {
+	if err := c.resolveConnectionTarget(ctx); err != nil {
+		return err
+	}
+
+	auth, err := c.getAuthTicket(ctx)
 	if err != nil {
 		return fmt.Errorf("auth: %w", err)
 	}
-	c.log.Printf("[AUTH] success ticket=%d deviceVersion=%d", ticket, version)
+
+	c.log.Printf("[AUTH] success deviceVersion=%d", auth.DeviceVersion)
 
 	sessionCtx, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()
 
-	controlConn, err := c.dial(sessionCtx)
-	if err != nil {
-		return fmt.Errorf("session connect: %w", err)
-	}
-	defer controlConn.Close()
-
-	if tcp, ok := controlConn.(*net.TCPConn); ok {
-		_ = tcp.SetNoDelay(true)
-		_ = tcp.SetReadBuffer(0x20000)
-		_ = tcp.SetWriteBuffer(0x10000)
+	if c.cfg.Source == SourceLAN {
+		if err := c.establishLANControlSession(
+			sessionCtx,
+			auth.Ticket,
+		); err != nil {
+			return err
+		}
 	}
 
-	sessionRequest := buildSessionRequest(c.cfg.DeviceID, ticket)
-	if err := c.writeStream(controlConn, sessionRequest); err != nil {
-		return fmt.Errorf("send command 377: %w", err)
-	}
-
-	// Command 477 is the observed response to command 377.
-	sessionResponse, err := readReply(
-		sessionCtx,
-		controlConn,
-		16,
-		5*time.Second,
-		60*time.Millisecond,
-	)
-	if err != nil {
-		return fmt.Errorf("receive command 477: %w", err)
-	}
-	if err := parseSessionResponse(sessionResponse); err != nil {
-		return err
-	}
-
-	c.log.Printf("[SESSION] control connection established")
-
-	_ = controlConn.Close()
-
-	// Media traffic uses a separate TCP connection.
+	// Open media connection.
 	conn, err := c.dial(sessionCtx)
 	if err != nil {
 		return fmt.Errorf("stream connect: %w", err)
@@ -169,17 +208,32 @@ func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()
 		_ = tcp.SetWriteBuffer(0x10000)
 	}
 
-	login := buildStreamLogin(c.cfg.DeviceID, ticket)
+	// Stream login.
+	login, err := c.makeStreamLoginPacket(auth)
+	if err != nil {
+		return err
+	}
+
 	if err := c.writeStream(conn, login); err != nil {
 		return fmt.Errorf("send command 301: %w", err)
 	}
 
-	resp, err := readReply(sessionCtx, conn, 412, 5*time.Second, 60*time.Millisecond)
+	resp, err := readReply(
+		sessionCtx,
+		conn,
+		412,
+		5*time.Second,
+		60*time.Millisecond,
+	)
 	if err != nil {
 		return fmt.Errorf("receive command 401: %w", err)
 	}
 
-	streamInfo, err := parseStreamLoginResponse(resp)
+	if c.cfg.Debug {
+		c.log.Printf("[RX-401] len=%d hex=% x", len(resp), resp)
+	}
+
+	streamInfo, err := c.parseStreamLoginReply(resp)
 	if err != nil {
 		return err
 	}
@@ -187,30 +241,41 @@ func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()
 	mux.SetDimensions(streamInfo.Width, streamInfo.Height)
 	mux.BeginSession()
 
-	c.log.Printf(
-		"[STREAM] login OK commVersion=%d size=%dx%d maxPacket=%d audio=%dHz/%dbit/%dch",
-		streamInfo.CommunicationVersion,
-		streamInfo.Width,
-		streamInfo.Height,
-		streamInfo.MaxPacketSize,
-		streamInfo.AudioFrequency,
-		streamInfo.AudioBits,
-		streamInfo.AudioChannels,
-	)
+	if c.cfg.Source == SourceLAN {
+		c.log.Printf(
+			"[STREAM] login OK commVersion=%d size=%dx%d maxPacket=%d audio=%dHz/%dbit/%dch",
+			streamInfo.CommunicationVersion,
+			streamInfo.Width,
+			streamInfo.Height,
+			streamInfo.MaxPacketSize,
+			streamInfo.AudioFrequency,
+			streamInfo.AudioBits,
+			streamInfo.AudioChannels,
+		)
+	} else {
+		c.log.Printf(
+			"[STREAM] Cloud login OK size=%dx%d",
+			streamInfo.Width,
+			streamInfo.Height,
+		)
+	}
 
 	var key []byte
-	if version > 30 {
-		key = mediaKey(ticket)
+	if auth.DeviceVersion > 30 {
+		key = mediaKey(auth.Ticket)
+
 		if c.cfg.Debug {
 			c.log.Printf("[KEY] media AES key derived (value hidden)")
 		}
 	}
 
+	// 303 and 2101 are shared by LAN and Cloud.
 	start, mediaRequest := buildStartStream()
 
 	if err := c.writeStream(conn, start); err != nil {
 		return fmt.Errorf("send command 303: %w", err)
 	}
+
 	if err := c.writeStream(conn, mediaRequest); err != nil {
 		return fmt.Errorf("send command 2101: %w", err)
 	}
@@ -238,7 +303,7 @@ func (c *Client) runSession(ctx context.Context, mux *videoMuxer, onMedia func()
 		sessionCtx,
 		conn,
 		mux,
-		version,
+		auth.DeviceVersion,
 		streamInfo,
 		key,
 		onMedia,
@@ -311,33 +376,148 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	return d.DialContext(ctx, "tcp", net.JoinHostPort(c.cfg.IP, fmt.Sprint(c.cfg.Port)))
 }
 
-func (c *Client) getAuthTicket(ctx context.Context) (uint32, byte, error) {
+func (c *Client) getAuthTicket(ctx context.Context) (authResponse, error) {
 	conn, err := c.dial(ctx)
 	if err != nil {
-		return 0, 0, err
+		return authResponse{}, err
 	}
 	defer conn.Close()
 
 	password, err := makePassword(c.cfg.Password)
 	if err != nil {
-		return 0, 0, err
+		return authResponse{}, err
 	}
-	request := buildAuthRequest(c.cfg.DeviceID, c.cfg.Username, password)
+
+	request, err := c.makeAuthPacket(password)
+	if err != nil {
+		return authResponse{}, err
+	}
+
 	if err := writeAllConn(conn, request); err != nil {
-		return 0, 0, err
+		return authResponse{}, err
 	}
+
 	resp, err := readReply(ctx, conn, 256, 5*time.Second, 60*time.Millisecond)
 	if err != nil {
-		return 0, 0, err
+		return authResponse{}, err
 	}
+
 	auth, err := parseAuthResponse(resp)
 	if err != nil {
-		if len(resp) >= 8 && getU32(resp, 0) == cmdAuthResponse && getU32(resp, 4) != 1001 {
-			return 0, 0, &authenticationError{err: err}
+		if len(resp) >= 8 &&
+			getU32(resp, 0) == cmdAuthResponse &&
+			getU32(resp, 4) != 1001 {
+			return authResponse{}, &authenticationError{err: err}
 		}
-		return 0, 0, err
+		return authResponse{}, err
 	}
-	return auth.Ticket, auth.DeviceVersion, nil
+
+	return auth, nil
+}
+
+func (c *Client) makeAuthPacket(password []byte) ([]byte, error) {
+	switch c.cfg.Source {
+	case SourceLAN:
+		return buildAuthRequest(
+			c.cfg.DeviceID,
+			c.cfg.Username,
+			password,
+		), nil
+
+	case SourceCloud:
+		return buildAuthRequest_cloud(
+			c.cfg.DeviceID,
+			uint32(c.cfg.Port),
+			c.cfg.Username,
+			password,
+		), nil
+
+	default:
+		return nil, fmt.Errorf("unsupported stream source %d", c.cfg.Source)
+	}
+}
+
+func (c *Client) makeStreamLoginPacket(auth authResponse) ([]byte, error) {
+	switch c.cfg.Source {
+	case SourceLAN:
+		return buildStreamLogin(c.cfg.DeviceID, auth.Ticket), nil
+
+	case SourceCloud:
+		return buildStreamLogin_cloud(
+			c.cfg.DeviceID,
+			uint32(c.cfg.Port),
+			u32LEBytes(auth.Ticket),
+			u32LEBytes(auth.SessionID),
+		), nil
+
+	default:
+		return nil, fmt.Errorf("unsupported stream source %d", c.cfg.Source)
+	}
+}
+
+func (c *Client) parseStreamLoginReply(p []byte) (streamLoginResponse, error) {
+	switch c.cfg.Source {
+	case SourceLAN:
+		return parseStreamLoginResponse(p)
+
+	case SourceCloud:
+		if err := checkStreamLoginResponse_cloud(p); err != nil {
+			return streamLoginResponse{}, err
+		}
+
+		// Cloud 401 does not expose verified LAN metadata.
+		// Actual dimensions arrive in the 0x1f media record.
+		return streamLoginResponse{
+			Width:  1280,
+			Height: 720,
+		}, nil
+
+	default:
+		return streamLoginResponse{}, fmt.Errorf(
+			"unsupported stream source %d",
+			c.cfg.Source,
+		)
+	}
+}
+
+func (c *Client) establishLANControlSession(
+	ctx context.Context,
+	ticket uint32,
+) error {
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return fmt.Errorf("session connect: %w", err)
+	}
+	defer conn.Close()
+
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
+		_ = tcp.SetReadBuffer(0x20000)
+		_ = tcp.SetWriteBuffer(0x10000)
+	}
+
+	request := buildSessionRequest(c.cfg.DeviceID, ticket)
+	if err := c.writeStream(conn, request); err != nil {
+		return fmt.Errorf("send command 377: %w", err)
+	}
+
+	response, err := readReply(
+		ctx,
+		conn,
+		16,
+		5*time.Second,
+		60*time.Millisecond,
+	)
+	if err != nil {
+		return fmt.Errorf("receive command 477: %w", err)
+	}
+
+	if err := parseSessionResponse(response); err != nil {
+		return err
+	}
+
+	c.log.Printf("[SESSION] LAN control connection established")
+	return nil
 }
 
 func (c *Client) receive(
@@ -386,9 +566,28 @@ func (c *Client) receive(
 			reportWatchdog("fragment header", err)
 			return err
 		}
+		if header[0] == 0x1f && c.cfg.Source == SourceCloud {
+			info, err := parseCloudMediaInfo(header)
+			if err != nil {
+				return fmt.Errorf("Cloud media info: %w", err)
+			}
+
+			mux.SetDimensions(info.Width, info.Height)
+
+			if c.cfg.Debug {
+				c.log.Printf(
+					"[CLOUD-MEDIA] dimensions=%dx%d value=0x%02x",
+					info.Width,
+					info.Height,
+					info.Value,
+				)
+			}
+
+			continue
+		}
 		fh, err := parseFragmentHeader(header)
 		if err != nil {
-			c.log.Printf("[SKIP] %v", err)
+			c.log.Printf("[SKIP] %v raw=%x", err, header)
 			continue
 		}
 		payload := make([]byte, int(fh.Length))

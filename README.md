@@ -6,7 +6,7 @@ The application does not invoke FFmpeg or depend on external media-processing to
 
 ## Features
 
-- LAN camera authentication and stream login.
+- LAN & Cloud camera authentication and stream login.
 - Media fragment reassembly and decryption.
 - H.264 and H.265/HEVC video capture.
 - MJPEG video capture.

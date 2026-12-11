@@ -27,6 +27,7 @@ type fileConfig struct {
 }
 
 type cameraFileConfig struct {
+	Source   string   `yaml:"source"`
 	IP       string   `yaml:"ip"`
 	Port     int      `yaml:"port"`
 	DeviceID deviceID `yaml:"device_id"`
@@ -135,8 +136,21 @@ func loadConfig(path string) (appConfig, error) {
 		entry := raw.Cameras[alias]
 		entry.IP = strings.TrimSpace(entry.IP)
 		entry.Username = strings.TrimSpace(entry.Username)
-		if entry.IP == "" || entry.Username == "" || entry.Password == "" {
-			return appConfig{}, fmt.Errorf("camera %q requires ip, username, and password", alias)
+
+		var ConnSource v380.Source
+
+		switch entry.Source {
+		case "lan":
+			ConnSource = v380.SourceLAN
+		case "cloud":
+			ConnSource = v380.SourceCloud
+		}
+
+		if ConnSource == v380.SourceLAN && entry.IP == "" {
+			return appConfig{}, fmt.Errorf("camera %q requires IP address", alias)
+		}
+		if entry.Username == "" || entry.Password == "" {
+			return appConfig{}, fmt.Errorf("camera %q requires username, and password", alias)
 		}
 		if entry.DeviceID == 0 {
 			return appConfig{}, fmt.Errorf("camera %q requires a non-zero device_id", alias)
@@ -151,6 +165,7 @@ func loadConfig(path string) (appConfig, error) {
 		cameras = append(cameras, cameraConfig{
 			Alias: alias,
 			V380: v380.Config{
+				Source:   ConnSource,
 				IP:       entry.IP,
 				Port:     entry.Port,
 				DeviceID: uint32(entry.DeviceID),

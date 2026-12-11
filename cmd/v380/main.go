@@ -23,6 +23,7 @@ func main() {
 	fs := flag.NewFlagSet("v380", flag.ExitOnError)
 	ip := fs.String("ip", env("V380_IP", ""), "camera IPv4 address")
 	port := fs.Int("port", envInt("V380_PORT", 8800), "camera TCP port")
+	source := fs.String("source", env("V380_SOURCE", "lan"), "source to connect camera from [lan|cloud]")
 	deviceID := fs.Uint("device-id", envUint("V380_DEVICE_ID", 0), "numeric V380 device ID")
 	username := fs.String("username", env("V380_USERNAME", ""), "camera username")
 	password := fs.String("password", "", "camera password (or use V380_PASSWORD environment variable)")
@@ -39,7 +40,17 @@ func main() {
 	if passwordValue == "" {
 		passwordValue = os.Getenv("V380_PASSWORD")
 	}
+	var ConnSource v380.Source
+	switch *source {
+	case "lan":
+		ConnSource = v380.SourceLAN
+	case "cloud":
+		ConnSource = v380.SourceCloud
+	default:
+		fatalf("unknown source: %s", source)
+	}
 	cfg := v380.Config{
+		Source:   ConnSource,
 		IP:       *ip,
 		Port:     *port,
 		DeviceID: uint32(*deviceID),

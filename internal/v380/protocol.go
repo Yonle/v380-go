@@ -147,6 +147,13 @@ type streamLoginResponse struct {
 	AudioChannels        byte
 }
 
+func checkStreamLoginResult(result int32) error {
+	if result == -11 || result == -12 {
+		return fmt.Errorf("stream login rejected: result=%d", result)
+	}
+	return nil
+}
+
 func parseStreamLoginResponse(p []byte) (streamLoginResponse, error) {
 	if len(p) < 8 {
 		return streamLoginResponse{}, fmt.Errorf("stream login response too short: %d bytes", len(p))
@@ -154,9 +161,8 @@ func parseStreamLoginResponse(p []byte) (streamLoginResponse, error) {
 	if getU32(p, 0) != 401 {
 		return streamLoginResponse{}, fmt.Errorf("unexpected stream login response command %d", getU32(p, 0))
 	}
-	result := int32(getU32(p, 4))
-	if result == -11 || result == -12 {
-		return streamLoginResponse{}, fmt.Errorf("stream login rejected: result=%d", result)
+	if err := checkStreamLoginResult(int32(getU32(p, 4))); err != nil {
+		return streamLoginResponse{}, err
 	}
 
 	r := streamLoginResponse{Width: 1280, Height: 720}
